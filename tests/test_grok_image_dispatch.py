@@ -25,6 +25,8 @@ from transcription_review_agent.review.errors import (
     ReviewUsageError,
 )
 from transcription_review_agent.grok_desktop.image_dispatch import (
+    _chat_message,
+    _create_exact,
     challenge_review_status,
     plan_grok_image_dispatch,
     preserve_grok_reply,
@@ -555,7 +557,9 @@ def test_chat_challenge_keeps_rules_and_drops_filesystem_instructions(
 
 
 def test_large_challenge_packet_is_attached_outside_the_task(tmp_path: Path) -> None:
-    task = _published(tmp_path, instructions=_RULES * 8, prompt="Read C:\\secret\\prompt.txt\n")
+    task = _published(
+        tmp_path, instructions=_RULES * 8, prompt="Read C:\\secret\\prompt.txt\n"
+    )
     prompt_bytes = (task / "prompt.txt").read_bytes()
     with pytest.raises(ReviewUsageError, match="already submitted"):
         plan_grok_image_dispatch(task)
@@ -668,16 +672,19 @@ def test_valid_challenge_json_is_review_acceptance(tmp_path: Path) -> None:
         }
     )
     saved = preserve_grok_reply(task, reply, tmp_path / "raw")
-    assert challenge_review_status(
-        ExchangeResult(
-            status=ExchangeStatus.SUCCESS,
-            sent=True,
-            request_id="batch-000903.1.challenge.r1.grok.a1",
-            agent_id=AGENT,
-            raw_reply=reply,
-        ),
-        saved,
-    ) == "accepted"
+    assert (
+        challenge_review_status(
+            ExchangeResult(
+                status=ExchangeStatus.SUCCESS,
+                sent=True,
+                request_id="batch-000903.1.challenge.r1.grok.a1",
+                agent_id=AGENT,
+                raw_reply=reply,
+            ),
+            saved,
+        )
+        == "accepted"
+    )
     assert saved.output_path is not None
     assert saved.output_path.read_bytes() == reply.encode("utf-8")
 
@@ -725,3 +732,36 @@ def test_host_script_sets_files_without_a_tcp_port() -> None:
     assert "DOM.setFileInputFiles" in script
     assert "input.sand-prompt-file-input" in script
     assert "remote-debugging-port" not in script
+
+
+def test_attempt_two_packet_leaves_the_attempt_one_file(tmp_path: Path) -> None:
+    """The document 415 retry found attempt 1's packet still at the fixed name."""
+
+    task = tmp_path / "grok"
+    task.mkdir()
+    packets = tmp_path / "packets"
+    packets.mkdir()
+    previous = packets / "first_pass_packet.txt"
+    attempt_one = (
+        "The request id is batch-000001.415.first_pass.r0.grok.a1.\n" + ("kept " * 500)
+    ).encode()
+    previous.write_bytes(attempt_one)
+    request_id = "batch-000001.415.first_pass.r0.grok.a2"
+    packet = f"The request id is {request_id}. Do not change the identity values.\n" + (
+        "next " * 500
+    )
+    message, path, _digest = _chat_message(
+        task,
+        packet,
+        request_id,
+        packets,
+        subject="first-pass task",
+        name="first_pass_packet.txt",
+        images="page image",
+    )
+    assert previous.read_bytes() == attempt_one
+    assert path is not None and path != previous
+    assert path.name in message
+    assert path.read_bytes() == packet.encode()
+    with pytest.raises(ReviewIntegrityError, match="existing provider result"):
+        _create_exact(previous, b"different")

@@ -22,7 +22,10 @@ from transcription_review_agent.review.controller import ReviewController
 from transcription_review_agent.review.desktop_file_queue import (
     DesktopFileQueue,
     publish_desktop_file_queue,
+    resolve_desktop_queue_root,
+    sync_authorized_provider_attempt,
 )
+from transcription_review_agent.review.runtime import provider_runtime
 from transcription_review_agent.review.desktop_result_intake import (
     DesktopIntakeReport,
     collect_desktop_first_pass,
@@ -65,6 +68,28 @@ class DesktopAcceptance:
     notes: dict[str, str]
 
 
+def require_desktop_pages(page_ids: tuple[str, ...]) -> None:
+    if page_ids != ("page_001",):
+        raise ReviewPolicyError("desktop queue supports one sealed page")
+
+
+def preflight_desktop_document(
+    controller: ReviewController,
+    *,
+    batch_id: str,
+    document_id: int,
+    queue_root: Path | str,
+    mount_root: Path | None = None,
+) -> None:
+    """Validate the sealed page and queue path before any external resource exists.
+
+    Does not register work, publish a queue, or dispatch a model request.
+    """
+
+    require_desktop_pages(controller.read_sealed_page_ids(batch_id, document_id))
+    resolve_desktop_queue_root(queue_root, mount_root=mount_root)
+
+
 def register_desktop_first_pass(
     controller: ReviewController,
     *,
@@ -80,8 +105,7 @@ def register_desktop_first_pass(
     """
 
     status = controller.open_sealed_document(batch_id, document_id)
-    if status.page_ids != ("page_001",):
-        raise ReviewPolicyError("desktop queue supports one sealed page")
+    require_desktop_pages(status.page_ids)
     for provider in _PROVIDERS:
         state = status.providers[provider]
         if state == "NOT_STARTED":
@@ -192,24 +216,71 @@ def load_registered_work_requests(
             raise ReviewIntegrityError(
                 "registered work request bytes do not match the ledger task"
             )
+        _state, document = controller._require_document(batch_id, document_id)
+        runtime = provider_runtime(
+            document, stage="first_pass", provider=provider, round_index=0
+        )
         if (
             request.provider != provider
             or request.stage != "first_pass"
-            or request.attempt != 1
+            or request.attempt != runtime.attempt
+            or request.task_id != runtime.task_id
             or request.page_ids != ["page_001"]
         ):
             raise ReviewIntegrityError(
-                "registered work request is not an attempt-1 desktop task"
+                "registered work request does not match the published desktop task"
             )
         found.append(request)
     return (found[0], found[1])
+
+
+def authorize_desktop_first_pass_retry(
+    controller: ReviewController,
+    *,
+    batch_id: str,
+    document_id: int,
+    provider: str,
+    queue_root: Path | str,
+    authorized: bool,
+    mount_root: Path | None = None,
+) -> Path:
+    """Publish one later attempt and point the desktop queue at that request.
+
+    The other provider's queue files and the sealed page image are not rewritten.
+    Calling this again while the new attempt is still waiting does not open a
+    third attempt.
+    """
+
+    path = controller.authorize_first_pass_retry(
+        batch_id,
+        document_id,
+        provider,
+        authorized=authorized,
+    )
+    requests = load_registered_work_requests(controller, batch_id, document_id)
+    sync_authorized_provider_attempt(
+        batches_dir=controller.batches_dir,
+        batch_id=batch_id,
+        document_id=document_id,
+        queue_root=queue_root,
+        work_requests=requests,
+        reviews_dir=controller.reviews_dir,
+        provider=provider,
+        authorized=authorized,
+        mount_root=mount_root,
+    )
+    return path
 
 
 def main(argv: list[str] | None = None) -> int:
     """Register, accept, or resume one document through the desktop queue."""
 
     parser = argparse.ArgumentParser(prog="desktop-e2e", add_help=True)
-    parser.add_argument("operation", choices=("register", "accept", "advance"))
+    parser.add_argument(
+        "operation", choices=("register", "accept", "advance", "authorize-retry")
+    )
+    parser.add_argument("--provider", choices=("gpt", "grok"))
+    parser.add_argument("--confirm-first-pass-retry", action="store_true")
     parser.add_argument("--batches-dir", required=True, type=Path)
     parser.add_argument("--reviews-dir", required=True, type=Path)
     parser.add_argument("--batch-id", required=True)
@@ -236,6 +307,22 @@ def main(argv: list[str] | None = None) -> int:
         reviews_dir=args.reviews_dir,
         config=load_review_config(),
     )
+    if args.operation == "authorize-retry":
+        if args.provider is None or not args.confirm_first_pass_retry:
+            raise ReviewUsageError(
+                "authorize-retry requires --provider and --confirm-first-pass-retry"
+            )
+        path = authorize_desktop_first_pass_retry(
+            controller,
+            batch_id=args.batch_id,
+            document_id=args.document_id,
+            provider=args.provider,
+            queue_root=args.queue_root,
+            authorized=True,
+            mount_root=args.mount_root,
+        )
+        print(path)
+        return 0
     if args.operation == "advance":
         from transcription_review_agent.review.document_run import (
             advance_document,

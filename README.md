@@ -152,9 +152,9 @@ The client does not download source files and does not write `state/` or `output
 
 `review-next validate` reads a provider file with the same parsing, identity, and evidence rules as `accept`. It does not append a ledger entry, rewrite the checkpoint, change provider status, or write the output file. `output_valid` and `eligible_for_acceptance` are separate. A valid file is not eligible once its attempt is `INVALID_OUTPUT`, and an attempt that is still `AWAITING_MANUAL_DISPATCH` can still have an invalid file. The command prints a JSON report. It exits 0 when the file is valid and 1 when it is not. Eligibility does not change that exit code.
 
-`INVALID_OUTPUT` stays terminal for that attempt. `review-next recover-invalid-output` publishes one new attempt in the same challenge round: a new task id, job id, and output path. The limit is one recovery per provider per round. It does not open another round, change the comparison, the selected dispute ids, the selection hash, or the `EVIDENCE_BOUND_V1` contract, and it does not move or edit the rejected file. The rejected attempt's task bundle is copied under `attempts/a01/task/` before the live task directory is updated. A second call, after the new attempt is already awaiting dispatch, prints the same work request and appends nothing.
+`INVALID_OUTPUT` stays terminal for that attempt. `review-next recover-invalid-output` publishes one new attempt in the same challenge round: a new task id, job id, and output path. The limit is one recovery per provider per round. It does not open another round, change the comparison, the selected dispute ids, the selection hash, or the round's challenge contract (`EVIDENCE_BOUND_V1` or `EVIDENCE_BOUND_V2`), and it does not move or edit the rejected file. The rejected attempt's task bundle is copied under `attempts/a01/task/` before the live task directory is updated. A second call, after the new attempt is already awaiting dispatch, prints the same work request and appends nothing.
 
-Recovery is refused when the provider already succeeded, the round is reconciled, the challenge stage is closed, the document is finalized, or the recovery limit is spent. `accept` still requires the new attempt's identity and, for `EVIDENCE_BOUND_V1`, an evidence reference and assessment on every selected dispute. Validate the new file before accept. A failed accept records `INVALID_OUTPUT` for the new attempt, and that second rejection cannot be recovered.
+Recovery is refused when the provider already succeeded, the round is reconciled, the challenge stage is closed, the document is finalized, or the recovery limit is spent. `accept` still requires the new attempt's identity and, for an evidence-bound round, an evidence reference and assessment on every selected dispute. `EVIDENCE_BOUND_V2` adds `TENTATIVE_SUPPORT`: a preferred reading that is not sufficient visual support and cannot become an automatic selection. Rounds already published as `EVIDENCE_BOUND_V1` keep that contract. A V1 file cannot use `TENTATIVE_SUPPORT`, and a historical `SUPPORTS_DECISION` is not reread as a tentative preference. Validate the new file before accept. A failed accept records `INVALID_OUTPUT` for the new attempt, and that second rejection cannot be recovered.
 
 For the isolated document 105 pilot, after this code is reviewed, the sequence is:
 
@@ -220,6 +220,30 @@ A preflight that sees no mounted user turn does not by itself prove the conversa
 
 `ResourceRegistry.register_owned` is the only way to record an agent-owned resource. A send does not claim a bot that already existed. The record stores provider, resource type, provider id, source-document id, lifecycle state, and ownership evidence. Local states move `ACTIVE` to `RETAINED` only after outputs are verified and a retain reason is set, then to `ELIGIBLE_FOR_CLEANUP` when that reason is cleared. `DELETED` is not reachable from this package.
 
+## Human verification ledger
+
+Explicit human transcription decisions are a separate journal from the review controller ledger. The file is `reviews/batch_<batch-id>/documents/document_<id>/human_verification/decisions.jsonl`. It is append-only. Replay is the effective decision for each dispute. A missing line is unreviewed. An abstention is a recorded decision with no selected reading. Neither one publishes a transcription, closes a challenge, finalizes a review, or creates learning memory.
+
+The command below prints the queue without starting a service:
+
+```bash
+python -m transcription_review_agent.review.human_verification \
+  --reviews-dir <reviews> --batch-id <batch-id> --document-id <id> \
+  queue
+```
+
+`submit --submission <file.json>` appends one decision. The same submission id is not written twice. A static `file://` page cannot write this file. Browser storage is not the ledger.
+
+The Hebrew workspace is served locally by one loopback process. It reuses the November viewer and posts each explicit save to `HumanVerificationSession`. It does not close a challenge or finalize a review.
+
+```bash
+python -m transcription_review_agent.review.human_review_host \
+  --reviews-dir <reviews> --batch-id <batch-id> --document-id <id> \
+  --port 8765
+```
+
+Open the printed `http://127.0.0.1:8765/` URL. Stop the process with Ctrl+C. The journal remains at `reviews/batch_<batch-id>/documents/document_<id>/human_verification/decisions.jsonl`. The helper refuses the live document 482 pilot path and any bind address other than loopback.
+
 ## Quality checks
 
 Install the development tools with the project:
@@ -237,8 +261,31 @@ mypy
 pytest
 ```
 
-`ruff check` uses Ruff's default rules and covers every Python file under `src/` and `tests/`. `ruff format --check` uses those same directories, and the unchanged modules listed in `[tool.ruff.format] exclude` are left out of formatting. Pass a directory, not an excluded file path: a file named on the command line is formatted even when it is excluded. `mypy` checks `transcription_review_agent.review` and `transcription_review_agent.grok_desktop`. The desktop adapter is not called by `review-next`.
+`ruff check` uses Ruff's default rules and covers every Python file under `src/` and `tests/`. `ruff format --check` uses those same directories, and the unchanged modules listed in `[tool.ruff.format] exclude` are left out of formatting. Pass a directory, not an excluded file path: a file named on the command line is formatted even when it is excluded. `mypy` checks `transcription_review_agent.review`, `transcription_review_agent.grok_desktop`, `transcription_review_agent.codex_desktop`, and `transcription_review_agent.desktop_orchestration`. `review-next` does not call the desktop adapters.
+
+## Closure and finalization
+
+`review-next close-challenge` needs `--closure-mode` and `--reason`. The mode is one of `NO_CHALLENGE_REQUESTED`, `SELECTED_ROUNDS_COMPLETE`, `NO_NEW_INFORMATION`, `ROUND_CAP`, or `PROVIDER_TERMINAL_FAILURE`. Comparison must already be recorded. A round with an open dispatch cannot be closed, and a round whose providers both succeeded must be reconciled first. `NO_CHALLENGE_REQUESTED` applies only when no round was opened. Every other mode needs at least one round. `PROVIDER_TERMINAL_FAILURE` is the mode for rounds that ended without a reconciled result. `NO_NEW_INFORMATION` and `ROUND_CAP` still require an unresolved dispute, and `ROUND_CAP` also requires the configured round cap to have been reached. Closure does not choose a reading. The same mode and reason can be repeated; a different closure is refused. A finalized review cannot be closed.
+
+`review-next finalize` writes `proposed_transcription.txt`, `review_report.json`, `review_manifest.json`, and `review_summary.md`. It does not write the archive bundle. It is refused while an opened stage is still pending or a provider is still awaiting dispatch, and when neither provider has a valid transcription. Substantive disputes need an explicit closure before a completed review. `--provisional` can publish an interim report without that closure. A repeated finalize of the same bytes returns the existing version and does not rewrite it.
+
+Saving a human decision does not close or finalize. When the human ledger or a stored human-integration seal selects the integrated path, the legacy `review-next` close and non-provisional finalize are refused. Human-integrated close and finalize stay explicit. `python -m transcription_review_agent.review.decision_integration` performs them only when `--authorization` is `AUTHORIZE_HUMAN_INTEGRATED_CLOSURE` or `AUTHORIZE_HUMAN_INTEGRATED_FINALIZATION` for that command. The desktop document run supplies those same phrases only when that run was asked to close or finalize. Close still needs a permitted integration assessment. Finalize needs the sealed closure from that assessment, and a stale seal is refused rather than migrated. Both paths refuse the live document 482 pilot path.
+
+## Desktop non-interference
+
+Autonomous desktop work must not take the operator's mouse, keyboard, or
+foreground windows. Prompt text, the Codex pipe, and a filesystem sandbox are
+not graphical containment. Unattended provider dispatch stays blocked while
+enforceable containment is missing. A supervised run is a separate
+per-process authorization: the operator must be present, desktop
+interference remains possible, and the authorization is not containment.
+An emergency stop pauses new dispatch and does not cancel an active Codex
+turn. Resume clears only the stop it observed and does not itself send.
+A preserved reply can be read by recovery; an explicit retry is a separate
+operator-confirmed operation and is not implied by recovery, resume, or
+quarantine rejection. Quarantine acceptance and rejection are specified in
+`docs/desktop-noninterference-policy.md`.
 
 ## This milestone
 
-Schemas, cursor rules, state transitions, ledger replay, bundle manifests, discovery, source acquisition, and batch sealing are in place. `review-next` runs the local file-based review on a sealed bundle: prepare work, inspect status, accept a provider file, and finalize. An interim report is a versioned snapshot and does not close the document. A completed review is a later version and does not rewrite earlier ones. Dispatch to GPT Work and Grok Bot stays manual. `review-next` does not scan, call a model API, automate a desktop, or write the archive. An invocation without an operation exits with status 2 before opening a socket.
+Schemas, cursor rules, state transitions, ledger replay, bundle manifests, discovery, source acquisition, and batch sealing are in place. `review-next` runs the local file-based review on a sealed bundle: prepare work, inspect status, accept a provider file, recover one invalid challenge output, close the challenge stage, and finalize. An interim report is a versioned snapshot and does not close the document. A completed review is a later version and does not rewrite earlier ones. `review-next` does not scan, call a model API, launch a desktop provider, or write the archive. Desktop orchestration can send only through the execution boundary above. An invocation without an operation exits with status 2 before opening a socket.

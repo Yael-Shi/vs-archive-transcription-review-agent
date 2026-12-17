@@ -12,6 +12,7 @@ class CodexStatus(str, Enum):
     UNCERTAIN = "uncertain"
     ERROR = "error"
     BLOCKED = "blocked"
+    QUARANTINED = "quarantined"
 
 
 @dataclass(frozen=True, slots=True)

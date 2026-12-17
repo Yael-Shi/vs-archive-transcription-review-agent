@@ -15,6 +15,7 @@ from test_review_challenge_groups import (
     _root,
     _setup,
 )
+from test_review_challenge_closure import _finalize
 from test_review_workflow import (
     BATCH_ID,
     DOCUMENT_ID,
@@ -279,7 +280,7 @@ def test_missing_evidence_fields_are_rejected_not_downgraded(tmp_path: Path) -> 
         controller.accept(BATCH_ID, DOCUMENT_ID, "gpt", stage="challenge")
     assert raised.value.reason == "schema"
     round_state = _document(controller).challenge_rounds[0]
-    assert round_state.challenge_contract == "EVIDENCE_BOUND_V1"
+    assert round_state.challenge_contract == "EVIDENCE_BOUND_V2"
 
 
 def test_new_round_contract_is_in_ledger_input_instructions_and_schema(
@@ -289,7 +290,7 @@ def test_new_round_contract_is_in_ledger_input_instructions_and_schema(
     request = _requests(controller, [names["word_r1"]])["gpt"]
     published = _published(controller)
     assert published.schema_version == "review-challenge-input-v3"
-    assert published.challenge_contract == "EVIDENCE_BOUND_V1"
+    assert published.challenge_contract == "EVIDENCE_BOUND_V2"
     ledger = (
         controller.reviews_dir / f"batch_{BATCH_ID}" / "controller" / "ledger.jsonl"
     ).read_text(encoding="utf-8")
@@ -300,13 +301,13 @@ def test_new_round_contract_is_in_ledger_input_instructions_and_schema(
         if item["event_type"] == "work_published" and item["stage"] == "challenge"
     ]
     assert {item["challenge_contract"] for item in challenge_events} == {
-        "EVIDENCE_BOUND_V1"
+        "EVIDENCE_BOUND_V2"
     }
     instructions = request.parent / "instructions_gpt.txt"
     schema = request.parent / "output_schema.json"
     assert "evidence_ref" in instructions.read_text(encoding="utf-8")
     schema_payload = json.loads(schema.read_text(encoding="utf-8"))
-    assert schema_payload["round_contract"] == "EVIDENCE_BOUND_V1"
+    assert schema_payload["round_contract"] == "EVIDENCE_BOUND_V2"
     assert "evidence_assessment" in schema_payload["decisions"]["fields"]
 
 
@@ -346,7 +347,7 @@ def test_replay_and_versions_keep_supported_result_and_prior_bytes(
         _deliver(controller, request)
         controller.accept(BATCH_ID, DOCUMENT_ID, provider, stage="challenge")
     _close_challenge(controller)
-    completed = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    completed = _finalize(controller)
     assert {name: path.read_bytes() for name, path in interim.items()} == prior
     version_two = _root(controller) / "final" / "versions" / "v002"
     assert version_two.is_dir()

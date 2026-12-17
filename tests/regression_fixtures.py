@@ -51,11 +51,42 @@ def sha256_file_bytes(data: bytes) -> str:
 
 
 def expected_dispute_id(
-    category: str, page_id: str, region_id: str | None, gpt_text: str, grok_text: str
+    category: str,
+    page_id: str,
+    region_id: str | None,
+    gpt_text: str,
+    grok_text: str,
+    *,
+    alignment_id: str | None = None,
+    gpt_region_ids: list[str] | None = None,
+    grok_region_ids: list[str] | None = None,
+    occurrence: int = 0,
+    repeated: bool = False,
 ) -> str:
-    """The documented ID formula, restated independently of production code."""
+    """Dispute-id formula, restated independently of production code.
 
-    raw = f"{category}|{page_id}|{region_id or ''}|{gpt_text}|{grok_text}"
+    A row whose category, page, region id, and two texts are unique keeps the
+    historical hash. A repeated row adds the alignment id, both region lists,
+    and the occurrence assigned while the comparison was built.
+    """
+
+    legacy = f"{category}|{page_id}|{region_id or ''}|{gpt_text}|{grok_text}"
+    if not repeated:
+        raw = legacy
+    else:
+        raw = "|".join(
+            (
+                category,
+                page_id,
+                region_id or "",
+                alignment_id or "",
+                ",".join([] if gpt_region_ids is None else gpt_region_ids),
+                ",".join([] if grok_region_ids is None else grok_region_ids),
+                gpt_text,
+                grok_text,
+                str(occurrence),
+            )
+        )
     return "dsp_" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
 
 
@@ -257,13 +288,26 @@ def check_document_expectations(
 
     ids = [item.dispute_id for item in first.disputes]
     assert len(ids) == len(set(ids)), "duplicate dispute IDs"
+    legacy_counts = Counter(
+        f"{item.category.value}|{item.page_id}|{item.region_id or ''}|{item.gpt_text}|{item.grok_text}"
+        for item in first.disputes
+    )
     for item in first.disputes:
+        legacy = (
+            f"{item.category.value}|{item.page_id}|{item.region_id or ''}|"
+            f"{item.gpt_text}|{item.grok_text}"
+        )
         assert item.dispute_id == expected_dispute_id(
             item.category.value,
             item.page_id,
             item.region_id,
             item.gpt_text,
             item.grok_text,
+            alignment_id=item.alignment_id,
+            gpt_region_ids=list(item.gpt_region_ids),
+            grok_region_ids=list(item.grok_region_ids),
+            occurrence=item.occurrence,
+            repeated=legacy_counts[legacy] > 1,
         ), "dispute ID is not derived from its row text"
 
     if "disputes" in expected:

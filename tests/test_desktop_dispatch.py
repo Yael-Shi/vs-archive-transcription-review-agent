@@ -178,6 +178,7 @@ class GrokRig:
         self.messages: list[str] = []
         self.attachments: list[tuple[str, ...]] = []
         self.refuse_bot = False
+        self.challenge_rejection: str | None = None
 
     def open(self) -> GrokSession:
         self.opened += 1
@@ -209,6 +210,10 @@ class GrokSession:
         if "grok-desktop:submit" in expression:
             return {"ok": True}
         if "grok-desktop:poll" in expression:
+            rejection = self.rig.challenge_rejection
+            if rejection is not None and ".challenge." in self.message:
+                state = "blocked" if rejection == "generation_blocked" else "failed"
+                return turn_poll([state], "")
             reply = self.rig.models.reply(self.message)
             if reply is None:
                 raise TimeoutError("poll")
@@ -430,6 +435,20 @@ def test_prompts_match_each_providers_interface(tmp_path: Path) -> None:
     assert '"stage": "first_pass"' in packet
     assert "Shape template, not a reading" in packet
     assert rig.models.requests["grok"].task_id in packet
+    assert 'as in "line one\\nline two"' in packet
+    assert 'as in "say \\"yes\\""' in packet
+    assert 'as in "mark\\\\note"' in packet
+    assert "Do not escape an escape." in packet
+    assert "Markdown code fence" in packet
+    challenge_packet = (
+        document.parent
+        / f"document_{DOCUMENT_ID}_dispatch_packets"
+        / "grok"
+        / "challenge_packet.txt"
+    ).read_text(encoding="utf-8")
+    assert 'as in "line one\\nline two"' in challenge_packet
+    assert "JSON string escaping is written once" in challenge_packet
+    assert "JSON string escaping is written once" not in first_codex
     first_grok = rig.grok.messages[0]
     assert len(first_grok) <= 2000
     assert "first_pass_packet.txt" in first_grok
@@ -538,7 +557,7 @@ def test_interrupted_send_resumes_without_a_second_send(tmp_path: Path) -> None:
     assert rig.grok.opened == grok_opened + 1  # only the Grok challenge
 
 
-def test_codex_timeout_is_recovered_not_resent(tmp_path: Path) -> None:
+def test_codex_timeout_is_not_resent_or_installed(tmp_path: Path) -> None:
     rig = _rig(tmp_path)
     gpt_first = rig.models.id_for("gpt", "first_pass")
     rig.models.override[gpt_first] = None
@@ -547,9 +566,10 @@ def test_codex_timeout_is_recovered_not_resent(tmp_path: Path) -> None:
     assert first.blocker == "dispatch_uncertain"
     rig.codex.complete(0, rig.models.first_pass["gpt"])
     resumed = rig.advance(rig.restarted(), packet_dir=tmp_path / "pending")
-    assert _dispatch(resumed)[("gpt", "first_pass")] == "installed"
+    assert _dispatch(resumed)[("gpt", "first_pass")] == "uncertain"
     assert [_request_id(item) for item in rig.codex.sent].count(gpt_first) == 1
-    assert resumed.stopped_at == "waiting_for_human"
+    assert resumed.stopped_at == "waiting_for_first_pass"
+    assert resumed.blocker == "dispatch_uncertain"
 
 
 def test_invalid_reply_is_preserved_and_never_resent(tmp_path: Path) -> None:
@@ -572,6 +592,100 @@ def test_invalid_reply_is_preserved_and_never_resent(tmp_path: Path) -> None:
     assert again.ledger_sequence == first.ledger_sequence
 
 
+def test_invalid_challenge_reply_is_rejected_without_acceptance(tmp_path: Path) -> None:
+    rig = _rig(tmp_path)
+    gpt_challenge = rig.models.id_for("gpt", "challenge")
+    rig.models.override[gpt_challenge] = (
+        '{"provider":"gpt","provider_interface":"GPT_WORK"}'
+    )
+    result = rig.advance(packet_dir=tmp_path / "pending")
+    assert _dispatch(result)[("gpt", "challenge")] == "invalid_reply"
+    assert result.challenge_providers == {
+        "gpt": "INVALID_OUTPUT",
+        "grok": "SUCCEEDED",
+    }
+    assert result.challenge_reconciled is False
+    assert not (
+        _challenge_root(tmp_path) / "gpt" / "output" / "challenge_gpt.json"
+    ).exists()
+    raw = (
+        tmp_path
+        / "raw"
+        / "dispatch"
+        / "challenge_round_01"
+        / "gpt"
+        / f"{gpt_challenge}.raw.txt"
+    )
+    assert raw.read_text(encoding="utf-8") == (
+        '{"provider":"gpt","provider_interface":"GPT_WORK"}'
+    )
+    review = next(Path(rig.controller.reviews_dir).rglob("challenge_gpt.json"))
+    assert review.read_bytes() == raw.read_bytes()
+    events = [
+        json.loads(line)
+        for line in next(Path(rig.controller.reviews_dir).rglob("ledger.jsonl"))
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    rejected = [item for item in events if item["event_type"] == "result_rejected"]
+    assert rejected[-1]["provider"] == "gpt"
+    assert rejected[-1]["stage"] == "challenge"
+    assert rejected[-1]["reason"] == "schema"
+    assert not any(
+        item["event_type"] == "result_accepted"
+        and item.get("provider") == "gpt"
+        and item.get("stage") == "challenge"
+        for item in events
+    )
+    sent = len(rig.codex.sent)
+    opened = rig.grok.opened
+    again = rig.advance(rig.restarted(), packet_dir=tmp_path / "pending")
+    assert len(rig.codex.sent) == sent
+    assert rig.grok.opened == opened
+    assert again.challenge_providers["gpt"] == "INVALID_OUTPUT"
+    assert again.ledger_sequence == result.ledger_sequence
+    assert again.challenge_reconciled is False
+
+
+def test_confirmed_challenge_rejection_is_terminal_and_not_resent(
+    tmp_path: Path,
+) -> None:
+    rig = _rig(tmp_path)
+    rig.grok.challenge_rejection = "generation_blocked"
+    result = rig.advance(packet_dir=tmp_path / "pending")
+    assert _dispatch(result)[("grok", "challenge")] == "provider_rejected"
+    assert result.challenge_providers["grok"] == "FAILED"
+    assert result.challenge_providers["gpt"] == "SUCCEEDED"
+    assert result.challenge_reconciled is False
+    marker = json.loads(
+        next((tmp_path / "raw").rglob("*.provider-rejection.json")).read_text(
+            encoding="utf-8"
+        )
+    )
+    assert marker["reason"] == "generation_blocked"
+    assert marker["retry"] is False
+    events = [
+        json.loads(line)
+        for line in next(Path(rig.controller.reviews_dir).rglob("ledger.jsonl"))
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip()
+    ]
+    assert [
+        (item["kind"], item["detail"])
+        for item in events
+        if item["event_type"] == "provider_failure" and item["stage"] == "challenge"
+    ] == [("provider_rejected", "generation_blocked")]
+    opened = rig.grok.opened
+    messages = len(rig.grok.messages)
+    again = rig.advance(rig.restarted(), packet_dir=tmp_path / "pending")
+    assert rig.grok.opened == opened
+    assert len(rig.grok.messages) == messages
+    assert again.challenge_providers["grok"] == "FAILED"
+    assert again.challenge_reconciled is False
+
+
 def test_reply_for_another_task_is_not_installed(tmp_path: Path) -> None:
     rig = _rig(tmp_path)
     grok_first = rig.models.id_for("grok", "first_pass")
@@ -579,11 +693,16 @@ def test_reply_for_another_task_is_not_installed(tmp_path: Path) -> None:
     wrong["task_id"] = rig.models.requests["gpt"].task_id
     rig.models.override[grok_first] = json.dumps(wrong)
     result = rig.advance(packet_dir=tmp_path / "pending")
-    assert _dispatch(result)[("grok", "first_pass")] == "invalid_reply"
-    assert result.blocker == "dispatch_invalid_reply"
+    grok = next(item for item in result.dispatch if item["provider"] == "grok")
+    assert grok["outcome"] == "uncertain"
+    assert grok["reason"] == (
+        "timeout_after_send: provider output does not match the published task"
+    )
+    assert result.blocker == "dispatch_uncertain"
     assert not (
         _queue_document(tmp_path) / "grok" / "output" / "transcription_grok.json"
     ).exists()
+    assert grok["raw_path"] is None
 
 
 def test_template_placeholder_reply_is_not_accepted(tmp_path: Path) -> None:
@@ -843,6 +962,7 @@ def test_live_command_refuses_without_authorization(
     ]
     for name in (
         "DESKTOP_DISPATCH_CONFIRM",
+        "DESKTOP_RESOURCE_CONFIRM",
         "GROK_ISO_CONFIRM",
         "GROK_IMAGE_SUBMIT",
     ):
@@ -855,9 +975,13 @@ def test_live_command_refuses_without_authorization(
     monkeypatch.setenv("GROK_ISO_CONFIRM", "1")
     monkeypatch.setenv("GROK_IMAGE_SUBMIT", "1")
     assert orchestration.main(base) == 2
-    assert "grok needs" in capsys.readouterr().err
+    assert "resource creation not confirmed" in capsys.readouterr().err
+    monkeypatch.setenv("DESKTOP_RESOURCE_CONFIRM", "1")
+    assert orchestration.main(base) == 2
+    assert "resource-dir" in capsys.readouterr().err
+    monkeypatch.delenv("DESKTOP_RESOURCE_CONFIRM", raising=False)
     assert orchestration.main([*base, "--providers", "gpt"]) == 2
-    assert "codex needs" in capsys.readouterr().err
+    assert "resource creation not confirmed" in capsys.readouterr().err
 
 
 def test_orchestration_has_no_forbidden_execution_paths() -> None:

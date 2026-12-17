@@ -1,8 +1,8 @@
 """JPEG dimensions and pixels for sealed page images.
 
-8-bit baseline (SOF0) grayscale or 4:4:4, and 8-bit progressive (SOF2)
-grayscale or YCbCr with sampling factors of 1 or 2, are accepted. The derived
-PNG is produced from those pixels. Sealed JPEG bytes are never rewritten.
+8-bit baseline (SOF0) and progressive (SOF2) grayscale or YCbCr with
+sampling factors of 1 or 2 are accepted. The derived PNG is produced from
+those pixels. Sealed JPEG bytes are never rewritten.
 """
 
 from __future__ import annotations
@@ -462,17 +462,12 @@ def jpeg_to_png(data: bytes) -> bytes:
     return encode_png(width, height, rows, bpp)
 
 
-def _decode_progressive(
-    data: bytes,
+def _sampled_components(
     width: int,
     height: int,
     frame: list[tuple[int, int, int, int]],
-) -> list[bytearray]:
-    """Decode an 8-bit progressive frame into grayscale or RGB rows.
-
-    Original bytes are only read. Restart intervals and sampling factors
-    outside 1 or 2 are rejected.
-    """
+) -> tuple[int, int, list[_ProgressiveComponent]]:
+    """Block grid for sampling factors of 1 or 2. Used by both frame types."""
 
     hmax = max(item[1] >> 4 for item in frame)
     vmax = max(item[1] & 0x0F for item in frame)
@@ -485,18 +480,35 @@ def _decode_progressive(
         sample_height = (height * vertical + vmax - 1) // vmax
         blocks_x = (sample_width + 7) // 8
         blocks_y = (sample_height + 7) // 8
-        component: _ProgressiveComponent = {
-            "id": component_id,
-            "h": horizontal,
-            "v": vertical,
-            "table": table,
-            "sample_width": sample_width,
-            "sample_height": sample_height,
-            "blocks_x": blocks_x,
-            "blocks_y": blocks_y,
-            "blocks": [[0] * 64 for _ in range(blocks_x * blocks_y)],
-        }
-        components.append(component)
+        components.append(
+            {
+                "id": component_id,
+                "h": horizontal,
+                "v": vertical,
+                "table": table,
+                "sample_width": sample_width,
+                "sample_height": sample_height,
+                "blocks_x": blocks_x,
+                "blocks_y": blocks_y,
+                "blocks": [[0] * 64 for _ in range(blocks_x * blocks_y)],
+            }
+        )
+    return hmax, vmax, components
+
+
+def _decode_progressive(
+    data: bytes,
+    width: int,
+    height: int,
+    frame: list[tuple[int, int, int, int]],
+) -> list[bytearray]:
+    """Decode an 8-bit progressive frame into grayscale or RGB rows.
+
+    Original bytes are only read. Restart intervals and sampling factors
+    outside 1 or 2 are rejected.
+    """
+
+    hmax, vmax, components = _sampled_components(width, height, frame)
     by_id = {int(item["id"]): item for item in components}
     mcus_x = (width + 8 * hmax - 1) // (8 * hmax)
     mcus_y = (height + 8 * vmax - 1) // (8 * vmax)
@@ -996,10 +1008,7 @@ def _sof0(data: bytes) -> tuple[int, int, list[tuple[int, int, int, int]], int]:
             start = 6 + index * 3
             component_id, sampling, table = payload[start : start + 3]
             horizontal, vertical = sampling >> 4, sampling & 0x0F
-            if marker == 0xC0:
-                if sampling != 0x11:
-                    raise ValueError("JPEG sampling other than 4:4:4 is not supported")
-            elif horizontal not in {1, 2} or vertical not in {1, 2}:
+            if horizontal not in {1, 2} or vertical not in {1, 2}:
                 raise ValueError("JPEG sampling factors must be 1 or 2")
             components.append((component_id, sampling, table, index))
         found = (width, height, components, marker)
@@ -1063,6 +1072,10 @@ def _decode_scan(
     scan: bytes,
     selected: list[tuple[int, int]],
 ) -> list[bytearray]:
+    if any(component[1] != 0x11 for component in frame):
+        return _decode_sampled_baseline(
+            width, height, frame, tables, quant, scan, selected
+        )
     bits = _Bits(scan)
     predictors = {component[0]: 0 for component in frame}
     by_id = {component[0]: component for component in frame}
@@ -1089,6 +1102,105 @@ def _decode_scan(
     if len(frame) == 1:
         return planes[frame[0][0]]
     return _rgb(planes, frame, width, height)
+
+
+def _decode_sampled_baseline(
+    width: int,
+    height: int,
+    frame: list[tuple[int, int, int, int]],
+    tables: dict[tuple[int, int], dict[tuple[int, int], int]],
+    quant: dict[int, list[int]],
+    scan: bytes,
+    selected: list[tuple[int, int]],
+) -> list[bytearray]:
+    """One sequential scan whose MCU contains more than one block.
+
+    Interleaved scans step by MCU and still consume a block that falls
+    outside the frame. A one-component scan is stored in block-raster order.
+    """
+
+    hmax, vmax, components = _sampled_components(width, height, frame)
+    by_id = {int(item["id"]): item for item in components}
+    bits = _Bits(scan)
+    predictors = {component[0]: 0 for component in frame}
+    if len(selected) == 1:
+        _decode_component_raster(bits, selected[0], by_id, tables, predictors)
+    else:
+        mcus_x = (width + 8 * hmax - 1) // (8 * hmax)
+        mcus_y = (height + 8 * vmax - 1) // (8 * vmax)
+        for mcu_y in range(mcus_y):
+            for mcu_x in range(mcus_x):
+                for component_id, table_ids in selected:
+                    component = by_id[component_id]
+                    horizontal = int(component["h"])
+                    vertical = int(component["v"])
+                    blocks_x = int(component["blocks_x"])
+                    blocks_y = int(component["blocks_y"])
+                    for block_y_offset in range(vertical):
+                        for block_x_offset in range(horizontal):
+                            block_x = mcu_x * horizontal + block_x_offset
+                            block_y = mcu_y * vertical + block_y_offset
+                            _store_baseline_block(
+                                bits,
+                                component,
+                                tables,
+                                predictors,
+                                component_id,
+                                table_ids,
+                                block_x if block_x < blocks_x else None,
+                                block_y if block_y < blocks_y else None,
+                            )
+    planes = {int(item["id"]): _render_component(item, quant) for item in components}
+    if len(frame) == 1:
+        return planes[frame[0][0]]
+    return _upsample_rgb(planes, components, width, height, hmax, vmax)
+
+
+def _decode_component_raster(
+    bits: _Bits,
+    choice: tuple[int, int],
+    by_id: dict[int, _ProgressiveComponent],
+    tables: dict[tuple[int, int], dict[tuple[int, int], int]],
+    predictors: dict[int, int],
+) -> None:
+    component_id, table_ids = choice
+    component = by_id[component_id]
+    blocks_x = int(component["blocks_x"])
+    for block_y in range(int(component["blocks_y"])):
+        for block_x in range(blocks_x):
+            _store_baseline_block(
+                bits,
+                component,
+                tables,
+                predictors,
+                component_id,
+                table_ids,
+                block_x,
+                block_y,
+            )
+
+
+def _store_baseline_block(
+    bits: _Bits,
+    component: _ProgressiveComponent,
+    tables: dict[tuple[int, int], dict[tuple[int, int], int]],
+    predictors: dict[int, int],
+    component_id: int,
+    table_ids: int,
+    block_x: int | None,
+    block_y: int | None,
+) -> None:
+    try:
+        dc_table = tables[(0, table_ids >> 4)]
+        ac_table = tables[(1, table_ids & 0x0F)]
+    except KeyError as exc:
+        raise ValueError("JPEG scan is missing a Huffman table") from exc
+    block = _decode_block(bits, dc_table, ac_table, predictors, component_id)
+    if block_x is None or block_y is None:
+        return
+    stored = component["blocks"]
+    assert isinstance(stored, list)
+    stored[block_y * int(component["blocks_x"]) + block_x] = block
 
 
 def _markers(data: bytes) -> list[tuple[int, bytes]]:

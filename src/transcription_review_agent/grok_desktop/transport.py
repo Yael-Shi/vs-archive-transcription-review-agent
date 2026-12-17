@@ -13,7 +13,11 @@ from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, NoReturn
 
-from transcription_review_agent.grok_desktop.profile import local_read_path
+from transcription_review_agent.grok_desktop.profile import (
+    local_read_path,
+    powershell_file_path,
+    windows_host_path,
+)
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 # pipe-host.ps1 waits 25s for the child, then up to three 30s discovery
@@ -32,6 +36,8 @@ HOST_STARTUP_BUDGET_SECONDS = (
 )
 HOST_READY_TIMEOUT_SECONDS = HOST_STARTUP_BUDGET_SECONDS + 15
 HOST_SHUTDOWN_TIMEOUT_SECONDS = HOST_BROWSER_CLOSE_SECONDS + HOST_STOP_WAIT_SECONDS + 3
+_STDERR_CAPTURE = 4096
+_STDERR_TEXT_LIMIT = 160
 
 
 class TransportError(Exception):
@@ -268,6 +274,32 @@ def windows_process_identity(pid: int) -> ProcessIdentity | None:
     return ProcessIdentity(pid, lines[0], lines[1])
 
 
+def signal_owned_grok_stop(log_path: Path) -> str:
+    """Ask the owned host to stop by writing its evidence id.
+
+    The host stop file is compared with the evidence id of the process it
+    launched. This does not call ``Stop-Process`` and does not choose a pid.
+    Zero or several evidence files are refused.
+    """
+
+    local = local_read_path(log_path)
+    parent = local.parent
+    prefix = local.name + ".run."
+    found: list[str] = []
+    if parent.is_dir():
+        for child in parent.iterdir():
+            name = child.name
+            if not name.startswith(prefix) or not name.endswith(".json"):
+                continue
+            evidence = name[len(prefix) : -len(".json")]
+            if _EVIDENCE_ID.fullmatch(evidence):
+                found.append(evidence)
+    if len(found) != 1:
+        raise TransportError("owned grok evidence is not unique")
+    Path(str(local) + ".stop").write_text(found[0], encoding="utf-8")
+    return found[0]
+
+
 def windows_stop_process(pid: int) -> None:
     """Stop one pid that the caller has already identified. No name match."""
 
@@ -290,6 +322,13 @@ def windows_stop_process(pid: int) -> None:
         raise OSError("stop failed")
 
 
+def _host_argument_path(path: Path, label: str) -> str:
+    try:
+        return windows_host_path(path)
+    except OSError as exc:
+        raise OSError(f"unusable Windows path for {label}") from exc
+
+
 def host_command(
     *,
     profile_dir: Path,
@@ -300,22 +339,26 @@ def host_command(
 ) -> list[str]:
     script = ASSETS / "pipe-host.ps1"
     evidence = evidence_id or new_evidence_id()
+    profile = _host_argument_path(profile_dir, "profile")
+    executable = _host_argument_path(exe_path, "executable")
+    settings = _host_argument_path(live_settings, "live settings")
+    log = _host_argument_path(log_path, "log")
     return [
         "powershell.exe",
         "-NoProfile",
         "-ExecutionPolicy",
         "Bypass",
         "-File",
-        str(script),
+        powershell_file_path(script),
         "-ConfirmLaunch",
         "-ProfileDir",
-        str(profile_dir),
+        profile,
         "-ExePath",
-        str(exe_path),
+        executable,
         "-LiveSettings",
-        str(live_settings),
+        settings,
         "-LogPath",
-        str(log_path),
+        log,
         "-EvidenceId",
         evidence,
     ]
@@ -352,6 +395,7 @@ class PowershellCdpSession:
         self._proc: Any = None
         self._stdout_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._stderr_text = ""
         self._proc = popen(
             command,
             stdin=subprocess.PIPE,
@@ -417,11 +461,29 @@ class PowershellCdpSession:
         self, exc: TransportError, *, cause: BaseException | None = None
     ) -> NoReturn:
         cleanup = self._abort_owned_host()
-        message = str(exc)
+        message = str(exc) + self._startup_diagnostic()
         if cleanup == "uncertain":
             message = f"{message}; host_cleanup_uncertain"
         message = self._with_baseline(message)
         raise TransportError(message, cleanup=cleanup) from (cause or exc)
+
+    def _startup_diagnostic(self) -> str:
+        """Exit code and a short stderr note. Paths and quotes are left out."""
+
+        thread = self._stderr_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=0.2)
+        parts: list[str] = []
+        proc = self._proc
+        code = proc.poll() if proc is not None else None
+        if isinstance(code, int) and not isinstance(code, bool):
+            parts.append(f"exit={code}")
+        note = _stderr_note(self._stderr_text)
+        if note:
+            parts.append(f"stderr={note}")
+        if not parts:
+            return ""
+        return "".join(f"; {part}" for part in parts)
 
     def _abort_owned_host(self) -> str:
         """Stop this host, then only the children it recorded.
@@ -568,9 +630,25 @@ class PowershellCdpSession:
         self._lines.put(None)
 
     def _drain_stderr(self) -> None:
-        if self._proc.stderr is None:
+        """Keep the error pipe empty and retain the first bounded chunk."""
+
+        stream = self._proc.stderr
+        if stream is None:
             return
-        self._proc.stderr.read()
+        chunks: list[str] = []
+        kept = 0
+        try:
+            while kept < _STDERR_CAPTURE:
+                block = stream.read(min(1024, _STDERR_CAPTURE - kept))
+                if not block:
+                    break
+                chunks.append(block)
+                kept += len(block)
+            while stream.read(1024):
+                continue
+        except Exception:
+            pass
+        self._stderr_text = "".join(chunks)
 
     def _read(self) -> dict[str, Any]:
         while True:
@@ -605,6 +683,36 @@ def decode_protocol_line(line: str) -> dict[str, Any] | None:
     return payload
 
 
+_EXIT_SUFFIX = re.compile(r"; exit=(-?\d+)\Z")
+_STDERR_SUFFIX = re.compile(r"; stderr=([A-Za-z0-9][A-Za-z0-9 ._-]{0,159})\Z")
+_STDERR_TOKEN = re.compile(r"[A-Za-z][A-Za-z0-9_]{0,59}")
+
+
+def _stderr_note(text: str) -> str:
+    """First useful error line, without quoted text or path-shaped tokens."""
+
+    chosen = ""
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith(("#<", "<", "+ ", "At ")):
+            continue
+        chosen = stripped
+        break
+    if not chosen:
+        return ""
+    without_quotes = re.sub(r"""'[^']*'|"[^"]*"|`[^`]*`""", " ", chosen)
+    without_paths = re.sub(
+        r"(?:\\\\[^\s]+|[A-Za-z]:\\[^\s]+|/mnt/[^\s]+|/[A-Za-z0-9._~/-]+)",
+        " ",
+        without_quotes,
+    )
+    words = re.sub(r"[^A-Za-z0-9]+", " ", without_paths).split()
+    note = " ".join(words)[:_STDERR_TEXT_LIMIT].strip()
+    if not note or not note[0].isalpha():
+        return ""
+    return note
+
+
 _KNOWN_HOST_ERRORS = {
     "launch not confirmed": "launch_not_confirmed",
     "normal profile": "normal_profile",
@@ -630,18 +738,33 @@ def classify_host_failure(exc: BaseException) -> str:
     if isinstance(exc, TransportError):
         message = str(exc).strip()
         flags: list[str] = []
+        exit_code: str | None = None
+        stderr_note = ""
         suffixes = (
             ("; host_cleanup_uncertain", "host_cleanup_uncertain"),
             ("; baseline_integrity_failed", "baseline_integrity_failed"),
         )
         while True:
+            removed = False
             for suffix, flag in suffixes:
                 if message.endswith(suffix):
                     flags.append(flag)
                     message = message[: -len(suffix)].strip()
+                    removed = True
                     break
-            else:
-                break
+            if removed:
+                continue
+            exit_match = _EXIT_SUFFIX.search(message)
+            if exit_match and exit_code is None:
+                exit_code = exit_match.group(1)
+                message = message[: exit_match.start()].strip()
+                continue
+            stderr_match = _STDERR_SUFFIX.search(message)
+            if stderr_match and not stderr_note:
+                stderr_note = stderr_match.group(1)
+                message = message[: stderr_match.start()].strip()
+                continue
+            break
         known = _KNOWN_HOST_ERRORS.get(message)
         if known is not None:
             code = known
@@ -654,6 +777,15 @@ def classify_host_failure(exc: BaseException) -> str:
         if not code:
             code = flags[0] if flags else "host_startup_failed"
             flags = flags[1:]
+        # A pipe close has no protocol error. Keep its exit and stderr visible
+        # without changing timeout or refusal codes.
+        if message == "host closed the pipe":
+            if exit_code is not None:
+                code = f"{code}:exit_{exit_code}"
+            token = stderr_note.replace(" ", "_").replace("-", "_").strip("_")
+            token = re.sub(r"_+", "_", token)
+            if _STDERR_TOKEN.fullmatch(token):
+                code = f"{code}:{token}"
         for flag in flags:
             code = f"{code}:{flag}"
         return code

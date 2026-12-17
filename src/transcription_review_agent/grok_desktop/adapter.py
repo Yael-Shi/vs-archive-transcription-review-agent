@@ -8,6 +8,9 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
+from transcription_review_agent.codex_desktop.execution_boundary import (
+    require_provider_execution,
+)
 from transcription_review_agent.grok_desktop.models import (
     ExchangeRequest,
     ExchangeResult,
@@ -78,9 +81,11 @@ class GrokDesktopAdapter:
         """Open the isolated app, set the composer files, and do not submit.
 
         The caller has to authorize the launch. This does not reserve a
-        request id and does not insert a message.
+        request id and does not insert a message. The launch is still a
+        desktop session, so it waits for the same containment gate.
         """
 
+        require_provider_execution()
         self._check_profile()
         session = self._open_session()
         try:
@@ -90,7 +95,14 @@ class GrokDesktopAdapter:
         finally:
             session.close()
 
-    def exchange(self, request: ExchangeRequest) -> ExchangeResult:
+    def exchange(
+        self,
+        request: ExchangeRequest,
+        *,
+        accept_reply: Callable[[str], str | None] | None = None,
+        occupied_agent_id: str = "",
+        occupied_bot_name: str = "",
+    ) -> ExchangeResult:
         self._check_profile()
         invalid = validate_request(
             agent_id=request.agent_id,
@@ -100,7 +112,11 @@ class GrokDesktopAdapter:
         )
         if invalid:
             return _error(request, reason=invalid)
-        replay = self._registry.begin_attempt(request)
+        replay = self._registry.begin_attempt(
+            request,
+            occupied_agent_id=occupied_agent_id,
+            occupied_bot_name=occupied_bot_name,
+        )
         if replay is not None:
             if replay.baseline == "failed":
                 raise TransportError(
@@ -108,6 +124,7 @@ class GrokDesktopAdapter:
                     cleanup=replay.cleanup,
                 )
             return replay
+        require_provider_execution()
         try:
             session = self._open_session()
         except Exception as exc:
@@ -127,6 +144,7 @@ class GrokDesktopAdapter:
                     request,
                     self._clock,
                     poll_timeout=self._poll_timeout,
+                    accept_reply=accept_reply,
                 )
             except Exception as exc:
                 result = _error(request, reason=f"exchange_failed:{type(exc).__name__}")
@@ -168,6 +186,50 @@ class GrokDesktopAdapter:
             raise persist_error
         return result
 
+    def recover(
+        self,
+        request: ExchangeRequest,
+        *,
+        occupied_agent_id: str = "",
+        occupied_bot_name: str = "",
+    ) -> ExchangeResult:
+        """Replay one stored exchange. This does not open a session or send.
+
+        A missing attempt stays uncertain and is not reserved. A stored
+        refusal or uncertain result is returned. A failed baseline still
+        fails closed. ``occupied_*`` does not authorize a new submission.
+        """
+
+        self._check_profile()
+        invalid = validate_request(
+            agent_id=request.agent_id,
+            bot_name=request.bot_name,
+            message=request.message,
+            request_id=request.request_id,
+        )
+        if invalid:
+            return _error(request, reason=invalid)
+        replay = self._registry.replay_attempt(
+            request,
+            occupied_agent_id=occupied_agent_id,
+            occupied_bot_name=occupied_bot_name,
+        )
+        if replay is None:
+            return ExchangeResult(
+                status=ExchangeStatus.UNCERTAIN,
+                sent=False,
+                request_id=request.request_id,
+                agent_id=request.agent_id,
+                reason="recovery_without_attempt",
+                replayed=True,
+            )
+        if replay.baseline == "failed":
+            raise TransportError(
+                "baseline_integrity_failed",
+                cleanup=replay.cleanup,
+            )
+        return replay
+
     def _persist(self, request: ExchangeRequest, result: ExchangeResult) -> None:
         self._registry.finish_attempt(result)
         self._write_diagnostics(request, result)
@@ -190,7 +252,27 @@ class GrokDesktopAdapter:
             "result": result.to_public_dict(),
         }
         path = self._diagnostics_dir / f"{safe_name}.json"
+        _retain_unsent_preflight(path)
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def _retain_unsent_preflight(path: Path) -> None:
+    """Keep one copy of an unsent prior-turn refusal before a later write."""
+
+    if not path.is_file():
+        return
+    kept = path.with_name(f"{path.stem}.not-sent.json")
+    if kept.exists():
+        return
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return
+    result = payload.get("result") if isinstance(payload, dict) else None
+    if not isinstance(result, dict):
+        return
+    if result.get("sent") is False and result.get("reason") == "prior_user_turns":
+        kept.write_bytes(path.read_bytes())
 
 
 def live_adapter(

@@ -80,6 +80,60 @@ CHALLENGE_IDENTITY_NOTE: Final = (
     "evidence_assessment. Copy evidence_ref from that dispute's supplied\n"
     "reference. Do not omit it.\n"
 )
+# Frozen suffix of the evidence-bound instructions published before tentative
+# support. New tasks do not use this text. Rounds already published with it
+# remain a valid EVIDENCE_BOUND_V1 contract.
+EVIDENCE_BOUND_V1_ASSESSMENT_NOTE: Final = (
+    "For every decision, provide evidence_ref and evidence_assessment.\n"
+    "evidence_ref must exactly copy one supplied reference for that dispute's\n"
+    "group/crop/full-page fallback, including kind, evidence_id, and page_id.\n"
+    "evidence_assessment is SUPPORTS_DECISION, INSUFFICIENT, or UNREADABLE.\n"
+    "Use INSUFFICIENT or UNREADABLE when the cited evidence does not support\n"
+    "your selected reading; matching another decision is not visual support.\n"
+)
+CHALLENGE_IDENTITY_NOTE_V2: Final = (
+    "Also copy round_index from work_request.json.\n"
+    "Return one decision for every required dispute id, and no other dispute.\n"
+    "For EVIDENCE_BOUND_V2, every decision includes evidence_ref and\n"
+    "evidence_assessment. Copy evidence_ref from that dispute's supplied\n"
+    "reference. Do not omit it.\n"
+)
+EVIDENCE_BOUND_V2_ASSESSMENT_NOTE: Final = (
+    "Re-examine the original page image before choosing. The crop is existing\n"
+    "pixels, not new detail. Do not change a reading merely to agree with the\n"
+    "other candidate. A completed first pass is not the correct reading.\n"
+    "Do not use an archive transcription or a website transcription.\n"
+    "Identify the visual features that support the reading you prefer.\n"
+    "Explain what distinguishes that reading from the competing reading or\n"
+    "readings, and consider whether the competing reading remains visually\n"
+    "plausible.\n"
+    "For every decision, provide evidence_ref and evidence_assessment.\n"
+    "evidence_ref must exactly copy one supplied reference for that dispute's\n"
+    "group/crop/full-page fallback, including kind, evidence_id, and page_id.\n"
+    "evidence_assessment is SUPPORTS_DECISION, TENTATIVE_SUPPORT, INSUFFICIENT,\n"
+    "or UNREADABLE.\n"
+    "SUPPORTS_DECISION means identifiable visual evidence sufficiently supports\n"
+    "the selected reading over the competing alternatives. Do not use it only\n"
+    "because a reading is plausible, grammatically preferable, semantically\n"
+    "expected, consistent with an ambiguous mark, or the same as another reading.\n"
+    "SUPPORTS_DECISION is valid only with CANDIDATE_X, CANDIDATE_Y, or\n"
+    "THIRD_READING. An UNRESOLVED decision has no selected reading, so use\n"
+    "INSUFFICIENT or UNREADABLE with it, not SUPPORTS_DECISION.\n"
+    "TENTATIVE_SUPPORT means you prefer CANDIDATE_X, CANDIDATE_Y, or a third\n"
+    "reading, but the visual evidence does not sufficiently distinguish it.\n"
+    "That preference is advisory. It is a legitimate outcome and does not\n"
+    "resolve the disagreement. TENTATIVE_SUPPORT cannot be combined with\n"
+    "UNRESOLVED. THIRD_READING still requires the exact third-reading text.\n"
+    "Return UNRESOLVED when no meaningful preference is justified. Abstaining\n"
+    "is a legitimate outcome. Do not manufacture certainty.\n"
+    "Linguistic plausibility, contextual expectation, and agreement with another\n"
+    "reading are not sufficient visual evidence. A plausible interpretation is\n"
+    "not a visually established reading. Retain uncertainty when the image does\n"
+    "not justify a stronger conclusion.\n"
+    "Use INSUFFICIENT when the cited evidence does not justify a supported\n"
+    "reading. Use UNREADABLE when the relevant original content cannot be read\n"
+    "reliably. Matching another decision is not visual support.\n"
+)
 
 
 def template_placeholder_problem(payload: object) -> str | None:
@@ -122,22 +176,71 @@ def identity_from_request(request: WorkRequest) -> dict[str, object]:
     }
 
 
+def evidence_bound_v1_instructions() -> str:
+    """Instructions published for ``EVIDENCE_BOUND_V1``.
+
+    The bytes are the evidence-bound instructions from before tentative
+    support. A persisted V1 task is still recognized by this text.
+    """
+
+    return (
+        LEGACY_CHALLENGE_INSTRUCTIONS
+        + IDENTITY_INSTRUCTION_NOTE
+        + CHALLENGE_IDENTITY_NOTE
+        + EVIDENCE_BOUND_V1_ASSESSMENT_NOTE
+    )
+
+
 def challenge_instructions(*, evidence_bound: bool) -> str:
-    """Current challenge instructions. The legacy prefix stays first."""
+    """Instructions for a newly published challenge task.
+
+    Evidence-bound text is ``EVIDENCE_BOUND_V2``. The legacy prefix stays
+    first. ``EVIDENCE_BOUND_V1`` keeps ``evidence_bound_v1_instructions``.
+    """
 
     text = LEGACY_CHALLENGE_INSTRUCTIONS + IDENTITY_INSTRUCTION_NOTE
-    text += CHALLENGE_IDENTITY_NOTE
     if not evidence_bound:
-        return text
-    return (
-        text
-        + "For every decision, provide evidence_ref and evidence_assessment.\n"
-        + "evidence_ref must exactly copy one supplied reference for that dispute's\n"
-        + "group/crop/full-page fallback, including kind, evidence_id, and page_id.\n"
-        + "evidence_assessment is SUPPORTS_DECISION, INSUFFICIENT, or UNREADABLE.\n"
-        + "Use INSUFFICIENT or UNREADABLE when the cited evidence does not support\n"
-        + "your selected reading; matching another decision is not visual support.\n"
-    )
+        return text + CHALLENGE_IDENTITY_NOTE
+    return text + CHALLENGE_IDENTITY_NOTE_V2 + EVIDENCE_BOUND_V2_ASSESSMENT_NOTE
+
+
+def challenge_instructions_for(contract: str | None) -> str:
+    """Instructions for the contract a round was, or will be, published with."""
+
+    if contract == "EVIDENCE_BOUND_V2":
+        return challenge_instructions(evidence_bound=True)
+    if contract == "EVIDENCE_BOUND_V1":
+        return evidence_bound_v1_instructions()
+    return challenge_instructions(evidence_bound=False)
+
+
+def evidence_assessment_contract_problem(
+    contract: str | None,
+    assessment: str | None,
+    *,
+    decision: str | None = None,
+) -> str | None:
+    """Reject an assessment the round contract does not define.
+
+    Historical ``SUPPORTS_DECISION`` values stay valid on ``EVIDENCE_BOUND_V1``,
+    including a V1 ``UNRESOLVED`` decision. They are not reinterpreted.
+    ``TENTATIVE_SUPPORT`` belongs only to ``EVIDENCE_BOUND_V2``. On V2,
+    ``SUPPORTS_DECISION`` means support for a selected reading, so it cannot
+    be paired with ``UNRESOLVED``.
+    """
+
+    if contract == "EVIDENCE_BOUND_V1" and assessment == "TENTATIVE_SUPPORT":
+        return "TENTATIVE_SUPPORT is not part of the EVIDENCE_BOUND_V1 contract"
+    if (
+        contract == "EVIDENCE_BOUND_V2"
+        and decision == "UNRESOLVED"
+        and assessment == "SUPPORTS_DECISION"
+    ):
+        return (
+            "EVIDENCE_BOUND_V2 does not accept SUPPORTS_DECISION "
+            "on an UNRESOLVED decision"
+        )
+    return None
 
 
 def legacy_challenge_instructions(*, evidence_bound: bool) -> str:
@@ -146,7 +249,32 @@ def legacy_challenge_instructions(*, evidence_bound: bool) -> str:
     return LEGACY_CHALLENGE_INSTRUCTIONS
 
 
+def evidence_bound_v1_schema_text() -> str:
+    """Output schema published for ``EVIDENCE_BOUND_V1``."""
+
+    return _challenge_schema_text(contract="EVIDENCE_BOUND_V1")
+
+
 def challenge_schema_text(*, evidence_bound: bool) -> str:
+    """Schema for a newly published challenge task.
+
+    Evidence-bound text is ``EVIDENCE_BOUND_V2``.
+    """
+
+    if not evidence_bound:
+        return _challenge_schema_text(contract=None)
+    return _challenge_schema_text(contract="EVIDENCE_BOUND_V2")
+
+
+def challenge_schema_text_for(contract: str | None) -> str:
+    if contract == "EVIDENCE_BOUND_V2":
+        return challenge_schema_text(evidence_bound=True)
+    if contract == "EVIDENCE_BOUND_V1":
+        return evidence_bound_v1_schema_text()
+    return challenge_schema_text(evidence_bound=False)
+
+
+def _challenge_schema_text(*, contract: str | None) -> str:
     decision_fields: dict[str, object] = {
         "dispute_id": "exact required decision ID",
         "decision": [
@@ -190,7 +318,7 @@ def challenge_schema_text(*, evidence_bound: bool) -> str:
             "fields": decision_fields,
         },
     }
-    if evidence_bound:
+    if contract == "EVIDENCE_BOUND_V1":
         document["round_contract"] = "EVIDENCE_BOUND_V1"
         decision_fields["evidence_ref"] = {
             "kind": ["GROUP", "CROP", "FULL_PAGE_FALLBACK"],
@@ -206,6 +334,31 @@ def challenge_schema_text(*, evidence_bound: bool) -> str:
             "EVIDENCE_BOUND_V1 requires evidence_ref and evidence_assessment "
             "on every decision. evidence_ref must copy kind, evidence_id, and "
             "page_id from one reference supplied for that dispute."
+        )
+    elif contract == "EVIDENCE_BOUND_V2":
+        document["round_contract"] = "EVIDENCE_BOUND_V2"
+        decision_fields["evidence_ref"] = {
+            "kind": ["GROUP", "CROP", "FULL_PAGE_FALLBACK"],
+            "evidence_id": "exactly as published for this dispute",
+            "page_id": "exactly as published for this dispute",
+        }
+        decision_fields["evidence_assessment"] = [
+            "SUPPORTS_DECISION",
+            "TENTATIVE_SUPPORT",
+            "INSUFFICIENT",
+            "UNREADABLE",
+        ]
+        document["evidence_binding"] = (
+            "EVIDENCE_BOUND_V2 requires evidence_ref and evidence_assessment "
+            "on every decision. evidence_ref must copy kind, evidence_id, and "
+            "page_id from one reference supplied for that dispute. "
+            "SUPPORTS_DECISION is sufficient visual support for the selected "
+            "reading and is valid only with CANDIDATE_X, CANDIDATE_Y, or "
+            "THIRD_READING. It is not valid with UNRESOLVED. "
+            "TENTATIVE_SUPPORT is a preferred reading without "
+            "sufficient visual distinction and requires a candidate or third "
+            "reading. TENTATIVE_SUPPORT cannot be combined with UNRESOLVED. "
+            "INSUFFICIENT and UNREADABLE do not support a reading."
         )
     return json.dumps(document, indent=2, sort_keys=True) + "\n"
 
@@ -264,19 +417,49 @@ def legacy_challenge_schema_text(*, evidence_bound: bool) -> str:
     )
 
 
-def recognized_challenge_schema_texts(*, evidence_bound: bool) -> frozenset[str]:
-    return frozenset(
-        {
-            challenge_schema_text(evidence_bound=evidence_bound),
-            legacy_challenge_schema_text(evidence_bound=evidence_bound),
-        }
+def _current_contract_texts(
+    *, evidence_bound: bool, contract: str | None
+) -> tuple[str, str]:
+    """Instruction and schema that form the current pair for this contract.
+
+    ``evidence_bound=True`` with no contract is the new V2 task. A persisted
+    V1 round passes ``EVIDENCE_BOUND_V1`` and is matched to its own frozen
+    texts, which stay current for that contract and are not current for V2.
+    """
+
+    if contract == "EVIDENCE_BOUND_V1":
+        return evidence_bound_v1_instructions(), evidence_bound_v1_schema_text()
+    if evidence_bound or contract == "EVIDENCE_BOUND_V2":
+        return (
+            challenge_instructions(evidence_bound=True),
+            challenge_schema_text(evidence_bound=True),
+        )
+    return (
+        challenge_instructions(evidence_bound=False),
+        challenge_schema_text(evidence_bound=False),
     )
 
 
-def recognized_challenge_instruction_texts(*, evidence_bound: bool) -> frozenset[str]:
+def recognized_challenge_schema_texts(
+    *, evidence_bound: bool, contract: str | None = None
+) -> frozenset[str]:
+    _instructions, schema = _current_contract_texts(
+        evidence_bound=evidence_bound, contract=contract
+    )
+    return frozenset(
+        {schema, legacy_challenge_schema_text(evidence_bound=evidence_bound)}
+    )
+
+
+def recognized_challenge_instruction_texts(
+    *, evidence_bound: bool, contract: str | None = None
+) -> frozenset[str]:
+    instructions, _schema = _current_contract_texts(
+        evidence_bound=evidence_bound, contract=contract
+    )
     return frozenset(
         {
-            challenge_instructions(evidence_bound=evidence_bound),
+            instructions,
             legacy_challenge_instructions(evidence_bound=evidence_bound),
         }
     )
@@ -288,23 +471,32 @@ def matching_challenge_contract_pair(
     *,
     evidence_bound: bool,
     grouped_note: str = "",
+    contract: str | None = None,
 ) -> Literal["current", "historical"] | None:
     """Return which published generation these two texts form, if either.
 
     A current instruction with a historical schema, or the reverse, is not a
     contract. Callers append ``grouped_note`` exactly as the task file does.
+    For an evidence-bound round, ``contract`` selects V1 or V2 current texts.
+    The pre-identity legacy pair remains the historical generation for both.
     """
 
-    if instruction_text == challenge_instructions(
-        evidence_bound=evidence_bound
-    ) + grouped_note and schema_text == challenge_schema_text(
-        evidence_bound=evidence_bound
+    current_instructions, current_schema = _current_contract_texts(
+        evidence_bound=evidence_bound, contract=contract
+    )
+    if (
+        instruction_text == current_instructions + grouped_note
+        and schema_text == current_schema
     ):
         return "current"
+    legacy_bound = evidence_bound or contract in {
+        "EVIDENCE_BOUND_V1",
+        "EVIDENCE_BOUND_V2",
+    }
     if instruction_text == legacy_challenge_instructions(
-        evidence_bound=evidence_bound
+        evidence_bound=legacy_bound
     ) + grouped_note and schema_text == legacy_challenge_schema_text(
-        evidence_bound=evidence_bound
+        evidence_bound=legacy_bound
     ):
         return "historical"
     return None

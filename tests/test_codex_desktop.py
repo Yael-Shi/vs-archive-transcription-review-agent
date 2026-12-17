@@ -21,6 +21,10 @@ from transcription_review_agent.codex_desktop.client import (
     attributed_reply,
     tool_call_params,
 )
+from transcription_review_agent.codex_desktop.execution_boundary import (
+    SEND_ARGUMENT_KEYS,
+    containment_available,
+)
 from transcription_review_agent.codex_desktop.focus import (
     focus_verdict,
     is_codex_desktop,
@@ -249,6 +253,7 @@ def test_uncertain_send_is_not_repeated(tmp_path: Path) -> None:
             PipeError("closed"),
             _read("no match", request_id="other"),
             _read("no match", request_id="other"),
+            _read("no match", request_id="other"),
         ]
     )
     client = _fast_client(tmp_path, transport)
@@ -263,7 +268,7 @@ def test_uncertain_send_is_not_repeated(tmp_path: Path) -> None:
     ) == 1
     assert [params["tool"] for _method, params in transport.calls].count(
         "read_thread"
-    ) == 2
+    ) == 3
 
 
 def test_ambiguous_rpc_error_is_not_resent(tmp_path: Path) -> None:
@@ -277,6 +282,7 @@ def test_ambiguous_rpc_error_is_not_resent(tmp_path: Path) -> None:
                 },
                 focus=_focus(),
             ),
+            _read("no match", request_id="other"),
             _read("no match", request_id="other"),
             _read("no match", request_id="other"),
         ]
@@ -313,7 +319,6 @@ def test_completion_timeout_stays_sent(tmp_path: Path) -> None:
             _read("no match", request_id="other"),
             _read("no match", request_id="other"),
             _read("no match", request_id="other"),
-            _read("no match", request_id="other"),
         ]
     )
     clock = {"now": 0.0}
@@ -335,15 +340,81 @@ def test_completion_timeout_stays_sent(tmp_path: Path) -> None:
     result = client.send(_request())
     assert result.status.value == "timeout"
     assert result.sent is True
-    assert client.send(_request()).replayed is True
+    replay = client.send(_request())
+    assert replay.replayed is True
+    assert replay.status.value == "timeout"
+    assert replay.reply == ""
+    assert replay.turn_id == ""
     assert [params["tool"] for _method, params in transport.calls].count(
         "send_message_to_thread"
     ) == 1
     recovery = [
         params for _method, params in transport.calls if params["tool"] == "read_thread"
     ]
-    assert len(recovery) == 4
-    assert len({params["callId"] for params in recovery}) == 4
+    assert len(recovery) == 3
+    assert len({params["callId"] for params in recovery}) == 3
+
+
+def test_send_arguments_cannot_confine_computer_use(tmp_path: Path) -> None:
+    transport = Scripted([_send_ok(), _read("CODEX_DESKTOP_IPC_OK")])
+    client = CodexDesktopClient(
+        transport,
+        AttemptJournal(tmp_path / "attempts.json"),
+        sleeper=lambda _s: None,
+        clock=lambda: 0,
+    )
+    assert client.send(_request()).status.value == "success"
+    arguments = transport.calls[0][1]["arguments"]
+    assert isinstance(arguments, dict)
+    assert set(arguments) == SEND_ARGUMENT_KEYS
+    assert containment_available() is False
+    assert "input" in str(arguments["prompt"]) or REQUEST in str(arguments["prompt"])
+
+
+def test_stale_deadline_snapshot_is_reread_before_timeout(tmp_path: Path) -> None:
+    transport = Scripted(
+        [
+            _send_ok(),
+            _read("not yet", request_id="other"),
+            _read("not yet", request_id="other"),
+            _read("CODEX_DESKTOP_IPC_OK"),
+        ]
+    )
+    client = _fast_client(tmp_path, transport)
+    result = client.send(_request())
+    assert result.status.value == "success"
+    assert result.sent is True
+    assert result.turn_id == "turn-1"
+    assert result.reply == "CODEX_DESKTOP_IPC_OK"
+    assert result.reason == ""
+    assert [params["tool"] for _method, params in transport.calls].count(
+        "send_message_to_thread"
+    ) == 1
+    reads = [
+        params for _method, params in transport.calls if params["tool"] == "read_thread"
+    ]
+    assert len(reads) == 3
+    assert len({params["callId"] for params in reads}) == 3
+
+
+def test_confirming_read_without_a_reply_still_times_out(tmp_path: Path) -> None:
+    transport = Scripted(
+        [
+            _send_ok(),
+            _read("no match", request_id="other"),
+            _read("no match", request_id="other"),
+            _read("still elsewhere", request_id="other"),
+        ]
+    )
+    client = _fast_client(tmp_path, transport)
+    result = client.send(_request())
+    assert result.status.value == "timeout"
+    assert result.reason == "completion_timeout"
+    assert result.reply == ""
+    assert result.turn_id == ""
+    assert [params["tool"] for _method, params in transport.calls].count(
+        "send_message_to_thread"
+    ) == 1
 
 
 def test_two_matching_turns_are_not_guessed() -> None:
@@ -855,8 +926,15 @@ def test_manifest_hash_is_required_before_dispatch(tmp_path: Path) -> None:
 def test_transport_rejects_a_mismatched_response_id(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def fake_run(command, input, **kwargs):  # type: ignore[no-untyped-def]
+    def fake_run(command, input=None, **kwargs):  # type: ignore[no-untyped-def]
         del kwargs
+        if command[0] == "wslpath":
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=r"\\wsl.localhost\Ubuntu\codex-pipe.ps1" + "\n",
+                stderr="",
+            )
         request = json.loads(input)
         sent = json.loads(base64.b64decode(request["frameBase64"]))
         assert isinstance(sent["id"], str) and sent["id"]
@@ -883,3 +961,36 @@ def test_transport_rejects_a_mismatched_response_id(
         PowershellCodexTransport().call(
             "tools/call", {"tool": "read_thread"}, timeout_s=1
         )
+
+
+def test_codex_helper_path_is_windows_accessible(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen: list[str] = []
+
+    def fake_run(command, input=None, **_kwargs):  # type: ignore[no-untyped-def]
+        if command[0] == "wslpath":
+            return subprocess.CompletedProcess(
+                command,
+                0,
+                stdout=r"\\wsl.localhost\Ubuntu\codex-pipe.ps1" + "\n",
+                stderr="",
+            )
+        del input
+        seen.append(command[command.index("-File") + 1])
+        return subprocess.CompletedProcess(
+            command, 0, stdout='{"ok": true, "pipes": []}', stderr=""
+        )
+
+    monkeypatch.setattr(
+        "transcription_review_agent.codex_desktop.pipe.subprocess.run", fake_run
+    )
+    monkeypatch.setattr("transcription_review_agent.grok_desktop.profile.os.name", "nt")
+    assert PowershellCodexTransport().discover() == []
+    assert seen == [str(HELPER)]
+
+    monkeypatch.setattr(
+        "transcription_review_agent.grok_desktop.profile.os.name", "posix"
+    )
+    assert PowershellCodexTransport().discover() == []
+    assert seen[1] == r"\\wsl.localhost\Ubuntu\codex-pipe.ps1"

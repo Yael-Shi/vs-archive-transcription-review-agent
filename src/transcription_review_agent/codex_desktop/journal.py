@@ -81,6 +81,17 @@ class AttemptJournal:
             self._write(attempts)
             return None
 
+    def lookup(self, request_id: str) -> StoredAttempt | None:
+        """Return one stored attempt without reserving, rewriting, or locking it.
+
+        The journal is replaced atomically, so a reader does not need the
+        writer lock and does not create a lock file.
+        """
+
+        if not self.path.is_file():
+            return None
+        return self._read().get(request_id)
+
     def finish(self, result: CodexResult) -> None:
         with self._locked():
             attempts = self._read()

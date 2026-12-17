@@ -37,6 +37,10 @@ from transcription_review_agent.review.paths import document_root, output_filena
 from transcription_review_agent.review.provider_output_contract import (
     template_placeholder_problem,
 )
+from transcription_review_agent.review.representation import (
+    RepresentationConsistencyError,
+    require_consistent_representation,
+)
 
 ProviderState = Literal["missing", "invalid", "ready", "unchanged"]
 
@@ -218,6 +222,10 @@ def _assess(raw: bytes, request: WorkRequest) -> tuple[bool, bool, str | None]:
     problem = template_placeholder_problem(model.model_dump(mode="json"))
     if problem is not None:
         return False, True, problem
+    try:
+        require_consistent_representation(model)
+    except RepresentationConsistencyError as exc:
+        return False, True, str(exc)
     return True, True, None
 
 

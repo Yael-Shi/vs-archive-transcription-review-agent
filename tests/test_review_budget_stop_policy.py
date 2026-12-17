@@ -60,6 +60,7 @@ SHA = "ab" * 32
 
 def _comparison(disputes: list[Dispute]) -> ComparisonFile:
     return ComparisonFile(
+        schema_version="review-comparison-v1",
         batch_id=BATCH_ID,
         document_id=DOCUMENT_ID,
         source_bundle_sha256=SHA,

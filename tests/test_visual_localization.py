@@ -680,7 +680,7 @@ def test_focus_prefers_confirmed_location_over_a_model_proposal() -> None:
         visual_proposals=proposal,
         confirmed_locations={name.candidate_id: confirmed[0]},
     )
-    listener = rendered.split('getElementById("focus-region")', 1)[1][:700]
+    listener = rendered.split('bind("focus-region"', 1)[1][:700]
     confirmed_at = listener.index('querySelector(".confirmed")')
     proposal_at = listener.index('querySelector(".proposal")')
     page_at = listener.index("fitPage(current)")

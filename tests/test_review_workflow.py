@@ -226,6 +226,25 @@ def _page(
     )
 
 
+def _synthetic_evidence_assessment(contract: object, decision: dict) -> str:
+    """Fill a missing assessment without forging V2 support for an abstention.
+
+    ``EVIDENCE_BOUND_V1`` still accepts ``SUPPORTS_DECISION`` on ``UNRESOLVED``.
+    ``EVIDENCE_BOUND_V2`` does not: an unresolved synthetic answer uses
+    ``INSUFFICIENT`` unless the fixture already chose ``UNREADABLE``.
+    A candidate or third reading still receives ``SUPPORTS_DECISION``.
+    """
+
+    existing = decision.get("evidence_assessment")
+    if contract == "EVIDENCE_BOUND_V2" and decision.get("decision") == "UNRESOLVED":
+        if existing in {"INSUFFICIENT", "UNREADABLE"}:
+            return existing
+        return "INSUFFICIENT"
+    if isinstance(existing, str) and existing:
+        return existing
+    return "SUPPORTS_DECISION"
+
+
 def _write_output(
     controller: ReviewController, request_path: Path, payload: dict[str, object]
 ) -> Path:
@@ -233,12 +252,16 @@ def _write_output(
     if request.get("stage") == "challenge":
         disputes_path = request_path.parent / "input" / "disputes.json"
         published = json.loads(disputes_path.read_text(encoding="utf-8"))
-        if published.get("challenge_contract") == "EVIDENCE_BOUND_V1":
+        if published.get("challenge_contract") in {
+            "EVIDENCE_BOUND_V1",
+            "EVIDENCE_BOUND_V2",
+        }:
             refs = {
                 dispute_id: group["evidence_refs"][0]
                 for group in published["groups"]
                 for dispute_id in group["dispute_ids"]
             }
+            contract = published.get("challenge_contract")
             for decision in payload.get("decisions", []):  # type: ignore[union-attr]
                 if (
                     isinstance(decision, dict)
@@ -246,7 +269,9 @@ def _write_output(
                     and decision.get("dispute_id") in refs
                 ):
                     decision["evidence_ref"] = refs[decision["dispute_id"]]
-                    decision["evidence_assessment"] = "SUPPORTS_DECISION"
+                    decision["evidence_assessment"] = _synthetic_evidence_assessment(
+                        contract, decision
+                    )
     doc_root = document_root(controller.reviews_dir, BATCH_ID, DOCUMENT_ID)
     target = doc_root / request["output_relative_path"]
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -299,7 +324,15 @@ def _close_challenge(
 ):
     """A4: a completed proposal with substantive disputes needs explicit closure."""
 
-    return controller.close_challenge(BATCH_ID, DOCUMENT_ID, mode=mode, reason=reason)
+    from test_review_challenge_closure import _close
+
+    return _close(controller, mode, reason)
+
+
+def _finalize(controller: ReviewController, **kwargs: object):
+    from test_review_challenge_closure import _finalize as _finalize_closed
+
+    return _finalize_closed(controller, **kwargs)
 
 
 def _snapshot(root: Path) -> dict[str, bytes]:
@@ -611,7 +644,7 @@ def test_coverage_gap_and_unresolved_challenge_remain_explicit(tmp_path: Path) -
         _write_output(other, request_path, challenge.model_dump(mode="json"))
         other.accept(BATCH_ID, DOCUMENT_ID, provider, stage="challenge")
     _close_challenge(other)
-    paths = other.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(other)
     text = paths["proposed_transcription.txt"].read_text(encoding="utf-8")
     assert "[Alpha / Alfa]" in text
     assert "Alpha" in text and "Alfa" in text
@@ -1089,7 +1122,7 @@ def test_unresolved_challenge_can_complete_and_agreement_is_not_proof(
         _write_output(unresolved, request_path, challenge.model_dump(mode="json"))
         unresolved.accept(BATCH_ID, DOCUMENT_ID, provider, stage="challenge")
     _close_challenge(unresolved)
-    paths = unresolved.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(unresolved)
     report = json.loads(paths["review_report.json"].read_text(encoding="utf-8"))
     text = paths["proposed_transcription.txt"].read_text(encoding="utf-8")
     assert report["review_completion"] == "completed"
@@ -1098,3 +1131,25 @@ def test_unresolved_challenge_can_complete_and_agreement_is_not_proof(
     assert report["decisions"][0]["remaining_uncertainty"] is True
     assert "[Ionnes / Iannes]" in text
     assert "Ionnes" in text and "Iannes" in text
+
+
+def test_synthetic_unresolved_answer_follows_the_active_contract() -> None:
+    assert (
+        _synthetic_evidence_assessment("EVIDENCE_BOUND_V2", {"decision": "UNRESOLVED"})
+        == "INSUFFICIENT"
+    )
+    assert (
+        _synthetic_evidence_assessment(
+            "EVIDENCE_BOUND_V2",
+            {"decision": "UNRESOLVED", "evidence_assessment": "UNREADABLE"},
+        )
+        == "UNREADABLE"
+    )
+    assert (
+        _synthetic_evidence_assessment("EVIDENCE_BOUND_V1", {"decision": "UNRESOLVED"})
+        == "SUPPORTS_DECISION"
+    )
+    assert (
+        _synthetic_evidence_assessment("EVIDENCE_BOUND_V2", {"decision": "CANDIDATE_X"})
+        == "SUPPORTS_DECISION"
+    )

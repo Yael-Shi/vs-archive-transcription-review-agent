@@ -111,6 +111,12 @@ def _setup(tmp_path: Path):
     return controller, substantive, other
 
 
+def _finalize(controller: ReviewController, **kwargs: object):
+    from test_review_challenge_closure import _finalize as _finalize_closed
+
+    return _finalize_closed(controller, **kwargs)
+
+
 def _root(controller: ReviewController) -> Path:
     return document_root(controller.reviews_dir, BATCH_ID, DOCUMENT_ID)
 
@@ -245,7 +251,7 @@ def test_unselected_disputes_stay_unresolved_and_report_lists_the_selection(
             chosen,
         )
     _close_challenge(controller)
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     text = paths["proposed_transcription.txt"].read_text(encoding="utf-8")
     assert "Alpha one" in text and "Bravo two" in text
     # Unselected spans keep both readings; no winner is fabricated.
@@ -310,7 +316,7 @@ def test_omitted_round_one_selection_is_recorded_for_both_providers(
     for provider, request in requests.items():
         _answer_and_accept(controller, provider, request, ids)
     _close_challenge(controller)
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     report = json.loads(paths["review_report.json"].read_text(encoding="utf-8"))
     assert report["challenge_selections"] == [
         {
@@ -718,7 +724,7 @@ def test_legacy_ledger_without_selection_replays_as_the_full_substantive_set(
     ) == ledger_text
     # Legacy reports do not gain a selection key.
     _close_challenge(replayed)
-    paths = replayed.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(replayed)
     report = json.loads(paths["review_report.json"].read_text(encoding="utf-8"))
     assert "challenge_selections" not in report
 
@@ -885,7 +891,7 @@ def test_selection_does_not_mutate_sealed_bundles(tmp_path: Path) -> None:
             chosen,
         )
     _close_challenge(controller)
-    controller.finalize(BATCH_ID, DOCUMENT_ID)
+    _finalize(controller)
     assert _snapshot(controller.batches_dir) == before
 
 

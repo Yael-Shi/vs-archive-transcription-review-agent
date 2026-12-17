@@ -169,6 +169,7 @@ def _comparison(
     unresolved_pages: list[str] | None = None,
 ) -> ComparisonFile:
     return ComparisonFile(
+        schema_version="review-comparison-v1",
         batch_id=BATCH,
         document_id=101,
         source_bundle_sha256=SHA,
@@ -345,10 +346,11 @@ def test_supported_x_y_and_third_readings_are_exact() -> None:
         assert decision.independently_verified is False
         assert decision.eligible_for_publication is False
         assert decision.eligible_for_writer_memory is False
-    third = "Alpha — kept"
+    third = "Alpha \u2014 kept"
     decision = _supported(dispute, "THIRD_READING", third, third=third)
     text = _render(gpt, grok, comparison, [decision])
-    assert text == f"@@ page_001\n{third}\n"
+    assert text == "@@ page_001\nAlpha - kept\n"
+    assert decision.selected_reading == third
     assert "Alpha, " not in text
     assert comparison.model_dump() == originals
     assert comparison.disputes[0].gpt_text == "Alpha, "
@@ -491,7 +493,7 @@ def test_cancellations_and_insertions_keep_provider_text() -> None:
         noted,
         [],
     )
-    assert text == "@@ page_001\nyouth and the middle\n"
+    assert text == "@@ page_001\nyouth and the middle\n[and / ∅]\n"
     assert "⟦and⟧" not in text
     assert "[deleted:" not in text
     left_note = "line a\nline b"
@@ -730,7 +732,7 @@ def test_several_disputes_on_one_span_are_not_duplicated() -> None:
         [],
     )
     assert both.count(shared) == 1
-    assert both.count("[and / ∅]") == 0
+    assert both.count("[and / ∅]") == 1
     assert both.count("[middle / centre]") == 1
 
 
@@ -943,8 +945,9 @@ def test_one_sided_notes_already_in_the_line_are_not_repeated() -> None:
         "@@ page_001\n"
         "Important events took place in the [Synagogues. / (synagogues).] "
         "Enlisting of soldiers in the two world wars\n"
+        "[in the two world wars / ∅]\n"
     )
-    assert "[in the two world wars / ∅]" not in wars_text
+    assert wars_text.count("[in the two world wars / ∅]") == 1
 
     egypt_lines = (
         (
@@ -991,7 +994,7 @@ def test_one_sided_notes_already_in_the_line_are_not_repeated() -> None:
         ),
         [],
     )
-    assert egypt_text.count("[Egypt / ∅]") == 0
+    assert egypt_text.count("[unlocated dsp-egypt: [Egypt / ∅]]") == 1
     assert egypt_text.count(egypt_lines[0][0]) == 1
     assert (
         "Nahum Effendi, [Chief / chief] [Rabbi / Rabi] of"

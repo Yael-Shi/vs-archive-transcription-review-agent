@@ -28,6 +28,7 @@ from regression_fixtures import (
     load_synthetic,
     check_document_expectations,
 )
+from test_review_challenge_closure import _finalize
 from test_review_challenge_groups import _labels, _pages
 from test_review_workflow import (
     BATCH_ID,
@@ -122,13 +123,29 @@ def _deliver_pages(controller: ReviewController, provider: str, pages) -> None:
 
 def _ids_match_rows(comparison) -> None:
     seen: list[str] = []
+    legacy_counts: dict[str, int] = {}
     for item in comparison.disputes:
+        legacy = (
+            f"{item.category.value}|{item.page_id}|{item.region_id or ''}|"
+            f"{item.gpt_text}|{item.grok_text}"
+        )
+        legacy_counts[legacy] = legacy_counts.get(legacy, 0) + 1
+    for item in comparison.disputes:
+        legacy = (
+            f"{item.category.value}|{item.page_id}|{item.region_id or ''}|"
+            f"{item.gpt_text}|{item.grok_text}"
+        )
         digest = expected_dispute_id(
             item.category.value,
             item.page_id,
             item.region_id,
             item.gpt_text,
             item.grok_text,
+            alignment_id=item.alignment_id,
+            gpt_region_ids=list(item.gpt_region_ids),
+            grok_region_ids=list(item.grok_region_ids),
+            occurrence=item.occurrence,
+            repeated=legacy_counts[legacy] > 1,
         )
         assert item.dispute_id == digest
         seen.append(digest)
@@ -225,11 +242,12 @@ def _both(
 
 
 def _close(controller: ReviewController, mode: str) -> None:
-    controller.close_challenge(
-        BATCH_ID,
-        DOCUMENT_ID,
-        mode=mode,
-        reason=f"Operator closed the local proposal as {mode}.",
+    from test_review_challenge_closure import _close as _close_with_review
+
+    _close_with_review(
+        controller,
+        mode,
+        f"Operator closed the local proposal as {mode}.",
     )
 
 
@@ -350,7 +368,7 @@ def test_zero_round_completion_uses_current_fixture_ids_and_keeps_alternatives(
     controller, comparison, sealed = _prepare_synthetic(tmp_path)
     comparison_sha = _document(controller).comparison_sha256
     with pytest.raises(ReviewPolicyError, match="explicitly closed"):
-        controller.finalize(BATCH_ID, DOCUMENT_ID)
+        _finalize(controller)
     provisional = controller.finalize(BATCH_ID, DOCUMENT_ID, provisional=True)
     saved = _version_bytes(controller, 1)
     assert (
@@ -362,7 +380,7 @@ def test_zero_round_completion_uses_current_fixture_ids_and_keeps_alternatives(
     assert _document(controller).challenge_closure is None
 
     _close(controller, "NO_CHALLENGE_REQUESTED")
-    completed = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    completed = _finalize(controller)
     assert _version_bytes(controller, 1) == saved
     assert _version_bytes(controller, 2) == {
         name: path.read_bytes() for name, path in completed.items()
@@ -392,8 +410,7 @@ def test_zero_round_completion_uses_current_fixture_ids_and_keeps_alternatives(
     assert format_unresolved_alternatives(missing.gpt_text, missing.grok_text) in text
     assert "youth and the middle" in _page(text, cancelled.page_id)
     assert (
-        format_unresolved_alternatives(cancelled.gpt_text, cancelled.grok_text)
-        not in text
+        format_unresolved_alternatives(cancelled.gpt_text, cancelled.grok_text) in text
     )
     gpt_order = next(
         page for page in comparison.page_originals if page.page_id == order.page_id
@@ -512,7 +529,7 @@ def test_partial_selection_supports_one_reading_and_leaves_the_rest_unresolved(
         assert item.eligible_for_publication is False
 
     _close(controller, "SELECTED_ROUNDS_COMPLETE")
-    completed = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    completed = _finalize(controller)
     assert saved == {name: path.read_bytes() for name, path in provisional.items()}
     assert _version_bytes(controller, 1) == saved
     text = completed["proposed_transcription.txt"].read_text(encoding="utf-8")
@@ -573,9 +590,9 @@ def test_provider_failure_closes_the_selection_without_a_winner(tmp_path: Path) 
         BATCH_ID, DOCUMENT_ID, "gpt", kind="quota", stage="challenge"
     )
     with pytest.raises(ReviewPolicyError, match="cannot be finalized"):
-        controller.finalize(BATCH_ID, DOCUMENT_ID)
+        _finalize(controller)
     _close(controller, "PROVIDER_TERMINAL_FAILURE")
-    completed = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    completed = _finalize(controller)
     report = json.loads(completed["review_report.json"].read_text(encoding="utf-8"))
     text = completed["proposed_transcription.txt"].read_text(encoding="utf-8")
     closure = {
@@ -712,7 +729,7 @@ def test_shared_group_members_stay_independent_across_later_rounds(
     assert kept[second.dispute_id].basis == "DUAL_MODEL_VISUAL_SUPPORT"
 
     _close(controller, "ROUND_CAP")
-    completed = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    completed = _finalize(controller)
     report = json.loads(completed["review_report.json"].read_text(encoding="utf-8"))
     text = completed["proposed_transcription.txt"].read_text(encoding="utf-8")
     assert report["review_completion"] == "completed"

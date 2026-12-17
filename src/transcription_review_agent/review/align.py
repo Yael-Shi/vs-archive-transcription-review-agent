@@ -48,8 +48,9 @@ _Step = _MissingGpt | _MissingGrok | _MatchStep | _SplitStep | _MergeStep | _Blo
 
 
 class _Piece:
-    def __init__(self, region_id: str, text: str, index: int) -> None:
+    def __init__(self, region_id: str, line_id: str, text: str, index: int) -> None:
         self.region_id = region_id
+        self.line_id = line_id
         self.index = index
         self.text = text
         self.tokens = tuple(_WORD.findall(text))
@@ -83,7 +84,9 @@ def _pieces(page: PageTranscription) -> list[_Piece]:
     pieces: list[_Piece] = []
     for region in ordered:
         for line in region.lines:
-            pieces.append(_Piece(region.region_id, line.text, len(pieces)))
+            pieces.append(
+                _Piece(region.region_id, line.line_id, line.text, len(pieces))
+            )
     return pieces
 
 
@@ -108,7 +111,7 @@ def _align_reordered(
                 "reordered" if match != piece.index else "matched",
                 [piece],
                 [other],
-                piece.index,
+                len(units),
             )
         )
     if len(units) != len(gpt) or not all(used):
@@ -128,29 +131,29 @@ def _align_monotonic(
             left, right = gpt[step[1]], grok[step[2]]
             _claim(seen_gpt, left.index)
             _claim(seen_grok, right.index)
-            units.append(_unit(page_id, "matched", [left], [right], left.index))
+            units.append(_unit(page_id, "matched", [left], [right], len(units)))
         elif step[0] == "missing_gpt":
             left = gpt[step[1]]
             _claim(seen_gpt, left.index)
-            units.append(_unit(page_id, "missing", [left], [], left.index))
+            units.append(_unit(page_id, "missing", [left], [], len(units)))
         elif step[0] == "missing_grok":
             right = grok[step[1]]
             _claim(seen_grok, right.index)
-            units.append(_unit(page_id, "missing", [], [right], right.index))
+            units.append(_unit(page_id, "missing", [], [right], len(units)))
         elif step[0] == "split":
             left = gpt[step[1]]
             rights = grok[step[2] : step[2] + step[3]]
             _claim(seen_gpt, left.index)
             for right in rights:
                 _claim(seen_grok, right.index)
-            units.append(_unit(page_id, "split", [left], rights, left.index))
+            units.append(_unit(page_id, "split", [left], rights, len(units)))
         elif step[0] == "merge":
             lefts = gpt[step[1] : step[1] + step[3]]
             right = grok[step[2]]
             for left in lefts:
                 _claim(seen_gpt, left.index)
             _claim(seen_grok, right.index)
-            units.append(_unit(page_id, "merged", lefts, [right], lefts[0].index))
+            units.append(_unit(page_id, "merged", lefts, [right], len(units)))
         elif step[0] == "block":
             lefts = gpt[step[1] : step[1] + step[3]]
             rights = grok[step[2] : step[2] + step[4]]
@@ -158,7 +161,7 @@ def _align_monotonic(
                 _claim(seen_gpt, left.index)
             for right in rights:
                 _claim(seen_grok, right.index)
-            units.append(_unit(page_id, "matched", lefts, rights, lefts[0].index))
+            units.append(_unit(page_id, "matched", lefts, rights, len(units)))
         else:
             raise RuntimeError(f"unknown alignment step {step[0]}")
     if len(seen_gpt) != len(gpt) or len(seen_grok) != len(grok):
@@ -346,9 +349,29 @@ def _unit(
 ) -> RegionAlignment:
     gpt_ids = _region_ids(gpt)
     grok_ids = _region_ids(grok)
+    gpt_line_ids = [piece.line_id for piece in gpt]
+    grok_line_ids = [piece.line_id for piece in grok]
+    gpt_line_indexes = [piece.index for piece in gpt]
+    grok_line_indexes = [piece.index for piece in grok]
     gpt_text = "\n".join(piece.text for piece in gpt)
     grok_text = "\n".join(piece.text for piece in grok)
-    identity = f"{page_id}|{kind}|{','.join(gpt_ids)}|{','.join(grok_ids)}|{gpt_text}|{grok_text}"
+    # Line ids and provider indexes distinguish a repeated line. Region ids
+    # alone do not: both providers number their own regions, and one region
+    # can contain the same words twice.
+    identity = "|".join(
+        (
+            page_id,
+            kind,
+            ",".join(gpt_ids),
+            ",".join(grok_ids),
+            ",".join(gpt_line_ids),
+            ",".join(grok_line_ids),
+            ",".join(str(index) for index in gpt_line_indexes),
+            ",".join(str(index) for index in grok_line_indexes),
+            gpt_text,
+            grok_text,
+        )
+    )
     return RegionAlignment(
         alignment_id="aln_" + sha256_text(identity)[:16],
         page_id=page_id,
@@ -358,4 +381,8 @@ def _unit(
         gpt_text=gpt_text,
         grok_text=grok_text,
         sequence=sequence,
+        gpt_line_ids=gpt_line_ids,
+        grok_line_ids=grok_line_ids,
+        gpt_line_indexes=gpt_line_indexes,
+        grok_line_indexes=grok_line_indexes,
     )

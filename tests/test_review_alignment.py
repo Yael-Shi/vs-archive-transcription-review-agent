@@ -226,6 +226,10 @@ def test_region_sequence_past_the_bound_fails_before_allocating_a_search() -> No
         align_page_regions(left, right)
 
 
+def _joined(regions: list[TextRegion]) -> str:
+    return "\n".join(line.text for region in regions for line in region.lines)
+
+
 def _lines(page: PageTranscription) -> list[str]:
     ordered = sorted(page.regions, key=lambda region: (region.order, region.region_id))
     return [line.text for region in ordered for line in region.lines]
@@ -284,8 +288,8 @@ def test_three_regions_are_not_paired_with_unrelated_six_region_spans() -> None:
         TextRegion(region_id="verso", order=5, lines=[]),
         TextRegion(region_id="margins", order=6, lines=[]),
     ]
-    left = _page("gpt", gpt_regions)
-    right = _page("grok", grok_regions)
+    left = _page(_joined(gpt_regions), gpt_regions)
+    right = _page(_joined(grok_regions), grok_regions)
     comparison = _compare(left, right)
     assert _recovered(comparison, "gpt") == _lines(left)
     assert _recovered(comparison, "grok") == _lines(right)
@@ -304,22 +308,18 @@ def test_three_regions_are_not_paired_with_unrelated_six_region_spans() -> None:
 
 
 def test_shifted_lines_are_not_zipped_by_index() -> None:
-    left = _page(
-        "left",
-        [
-            _region("a", 1, "alpha"),
-            _region("b", 2, "UNIQUEINSERT"),
-            _region("c", 3, "gamma"),
-        ],
-    )
-    right = _page(
-        "right",
-        [
-            _region("a", 1, "alpha"),
-            _region("c", 2, "gamma"),
-            _region("d", 3, "TRAILINGONLY"),
-        ],
-    )
+    left_regions = [
+        _region("a", 1, "alpha"),
+        _region("b", 2, "UNIQUEINSERT"),
+        _region("c", 3, "gamma"),
+    ]
+    right_regions = [
+        _region("a", 1, "alpha"),
+        _region("c", 2, "gamma"),
+        _region("d", 3, "TRAILINGONLY"),
+    ]
+    left = _page(_joined(left_regions), left_regions)
+    right = _page(_joined(right_regions), right_regions)
     comparison = _compare(left, right)
     assert _recovered(comparison, "gpt") == ["alpha", "UNIQUEINSERT", "gamma"]
     assert _recovered(comparison, "grok") == ["alpha", "gamma", "TRAILINGONLY"]

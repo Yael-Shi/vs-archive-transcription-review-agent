@@ -10,6 +10,7 @@ from transcription_review_agent.review.formatting import (
     content_is_unresolved,
     decision_selects_dispute,
     explicit_illegible_side,
+    format_unlocated_unresolved,
     format_unresolved_alternatives,
     recorded_alternative_readings,
     render_aligned_span,
@@ -22,6 +23,7 @@ from transcription_review_agent.review.models import (
     FirstPassOutput,
     Identification,
     IndependenceRecord,
+    IntegratedFragmentRecord,
     PageTranscription,
     QualityLabel,
     ReconciledDecision,
@@ -29,7 +31,11 @@ from transcription_review_agent.review.models import (
     ReviewReport,
     SourceEvidence,
 )
-from transcription_review_agent.review.spans import same_span
+from transcription_review_agent.review.spans import link_alignment, same_span
+from transcription_review_agent.review.typography import (
+    canonicalize_typography,
+    typographic_equivalence,
+)
 
 _LABELS_HE = {
     QualityLabel.NO_MATERIAL_DISPUTES: "אין מחלוקות מהותיות",
@@ -88,17 +94,34 @@ def classify_quality(
     decisions: list[ReconciledDecision] | None = None,
     challenge_closure: ChallengeClosureRecord | None = None,
     interim: bool = False,
+    fragments: list[IntegratedFragmentRecord] | None = None,
 ) -> QualityLabel:
     """Quality is separate from execution. A finished run may stay unresolved.
 
-    ``UNRESOLVED_CONTENT`` comes from comparison rows, decisions, closure, and
-    recorded unresolved pages. Rendered marker strings are not consulted.
+    Without ``fragments``, ``UNRESOLVED_CONTENT`` comes from comparison rows,
+    decisions, closure, and recorded unresolved pages. With ``fragments``, the
+    human-integration application outcomes are authoritative for disputes.
+    Page-level unresolved text and explicit illegible spans stay unresolved.
+    An applied alignment's region ids do not clear those spans: the same id
+    can occur on another provider, another page, or another line. Rendered
+    marker strings are not consulted.
     """
 
     if single_provider:
         return QualityLabel.SINGLE_PROVIDER_PROVISIONAL
     if _coverage_gaps(gpt, grok):
         return QualityLabel.INCOMPLETE_COVERAGE
+    if fragments is not None:
+        if _unaddressed_source_uncertainty(gpt, grok, comparison):
+            return QualityLabel.UNRESOLVED_CONTENT
+        if any(not item.content_resolved for item in fragments):
+            return QualityLabel.UNRESOLVED_CONTENT
+        if fragments or (
+            comparison is not None
+            and any(item.substantive for item in comparison.disputes)
+        ):
+            return QualityLabel.RESOLVED_WITH_WARNINGS
+        return QualityLabel.NO_MATERIAL_DISPUTES
     if interim:
         return QualityLabel.UNRESOLVED_CONTENT
     if content_is_unresolved(comparison, decisions, challenge_closure):
@@ -106,6 +129,33 @@ def classify_quality(
     if comparison is not None and any(item.substantive for item in comparison.disputes):
         return QualityLabel.RESOLVED_WITH_WARNINGS
     return QualityLabel.NO_MATERIAL_DISPUTES
+
+
+def _unaddressed_source_uncertainty(
+    gpt: FirstPassOutput | None,
+    grok: FirstPassOutput | None,
+    comparison: ComparisonFile | None,
+) -> bool:
+    """Source uncertainty the available evidence does not resolve.
+
+    ``unresolved_text_present`` belongs to the page. An explicit illegible
+    span stays unresolved as well. Alignment region ids are not occurrence
+    identities, so applying one reading does not clear a span that happens
+    to reuse a region id. Provider agreement is not human verification.
+    """
+
+    if comparison is not None and comparison.unresolved_text_page_ids:
+        return True
+    for output in (gpt, grok):
+        if output is None:
+            continue
+        for page in output.pages:
+            if page.coverage.unresolved_text_present:
+                return True
+            for span in page.unreadable_spans:
+                if span.text_marker in {"illegible", "[illegible]"}:
+                    return True
+    return False
 
 
 def coverage_gap_ids(
@@ -150,6 +200,7 @@ def build_report(
     source_evidence: list[SourceEvidence] | None = None,
     challenge_selections: list[ChallengeSelectionRecord] | None = None,
     challenge_closure: ChallengeClosureRecord | None = None,
+    human_integration: object | None = None,
 ) -> ReviewReport:
     unresolved = [] if comparison is None else list(comparison.unresolved_text_page_ids)
     return ReviewReport(
@@ -173,6 +224,7 @@ def build_report(
         ),
         challenge_closure=challenge_closure,
         alternative_readings=recorded_alternative_readings(gpt, grok) or None,
+        human_integration=human_integration,  # type: ignore[arg-type]
     )
 
 
@@ -208,7 +260,7 @@ def hebrew_summary(
 
 
 def _single_page(page: PageTranscription) -> str:
-    body = page.diplomatic_transcription
+    body = canonicalize_typography(page.diplomatic_transcription)
     if not page.coverage.coverage_complete:
         body = "[coverage-incomplete]\n" + body
     return body
@@ -247,12 +299,15 @@ def _pair_page(
     if not left.coverage.coverage_complete or not right.coverage.coverage_complete:
         parts.append("[coverage-incomplete]")
     ordered = sorted(alignments, key=lambda item: item.sequence)
+    represented: set[str] = set()
     for alignment in ordered:
         related = [
             item
             for item in substantive
-            if item.category.value != "READING_ORDER" and same_span(item, alignment)
+            if item.category.value != "READING_ORDER"
+            and _linked_to(item, alignment, ordered)
         ]
+        represented.update(item.dispute_id for item in related)
         parts.append(
             render_aligned_span(
                 alignment.gpt_text,
@@ -267,11 +322,38 @@ def _pair_page(
                 ),
             )
         )
+    for item in substantive:
+        if item.category.value == "READING_ORDER" or item.dispute_id in represented:
+            continue
+        if typographic_equivalence(item.gpt_text, item.grok_text) is not None:
+            continue
+        if decision_selects_dispute(decisions.get(item.dispute_id), item):
+            continue
+        # No single aligned line. The marker stays outside every line.
+        parts.append(format_unlocated_unresolved(item))
     # unresolved_text_present means a reading is still uncertain. Comparison
     # and quality already record that. It is not an unreadable region, so
     # the proposal does not add [unreadable]. A marker written in the
     # diplomatic text stays in that text.
     return "\n".join(part for part in parts if part != "")
+
+
+def _linked_to(
+    dispute: Dispute,
+    alignment: RegionAlignment,
+    alignments: list[RegionAlignment],
+) -> bool:
+    """Whether ``alignment`` is the only span ``dispute`` belongs to.
+
+    ``same_span`` is the shared membership rule. A dispute that still
+    matches more than one span is not placed on any of them: repeated
+    text is not a location. ``link_alignment`` is that uniqueness test.
+    """
+
+    if not same_span(dispute, alignment):
+        return False
+    linked = link_alignment(dispute, alignments)
+    return linked is not None and linked.alignment_id == alignment.alignment_id
 
 
 def _reading_order_selected(

@@ -10,14 +10,18 @@ The rule turns two provider decisions for one dispute into one
     Both providers gave the same label (and, for ``THIRD_READING``, the exact
     same third-reading string), both cite a visual evidence reference that
     belongs to this dispute, and both state ``SUPPORTS_DECISION``.
+    ``TENTATIVE_SUPPORT`` is not sufficient support.
 
 ``UNRESOLVED``
     Anything else that is still well formed: different labels, a provider
-    that is itself unresolved, ``INSUFFICIENT`` or ``UNREADABLE`` evidence, or
-    differing third readings. When both providers nevertheless support a
-    reading and those readings share a safely aligned span, the record keeps
-    ``partial_agreements``. Shared text is adopted only there. The dispute
-    stays unresolved, and every differing span stays visible.
+    that is itself unresolved, tentative support, ``INSUFFICIENT`` or
+    ``UNREADABLE`` evidence, or differing third readings. A tentative
+    preference stays on the provider decision and assessment. It is not
+    copied into ``selected_reading``. When both providers nevertheless
+    report ``SUPPORTS_DECISION`` for readings that share a safely aligned
+    span, the record keeps ``partial_agreements``. Shared text is adopted
+    only there. Tentative support does not create a partial agreement.
+    The dispute stays unresolved, and every differing span stays visible.
 
 Automatically supported is not independently verified. It means that two
 model outputs met a reproducible rule. It is never ground truth, never
@@ -202,6 +206,14 @@ def reconcile_challenge(
         basis = "INSUFFICIENT_EVIDENCE"
     elif not thirds_match:
         basis = "THIRD_READING_MISMATCH"
+    elif (
+        gpt.evidence_assessment != "SUPPORTS_DECISION"
+        or grok.evidence_assessment != "SUPPORTS_DECISION"
+    ):
+        # Matching labels are not enough. A tentative preference, on either
+        # side, keeps the dispute unresolved. The preference itself remains
+        # on the provider decision and assessment fields.
+        basis = "TENTATIVE_SUPPORT"
     else:
         basis = "DUAL_MODEL_VISUAL_SUPPORT"
 
@@ -247,9 +259,11 @@ def reconcile_challenge(
 def _supported_reading(decision: ChallengeDecision, dispute: Dispute) -> str | None:
     """The reading this decision explicitly supports, or ``None``.
 
-    Support is the structured assessment plus a candidate or third reading.
-    The prose in ``visual_evidence`` is not consulted. An unresolved decision
-    supports nothing, even when its assessment says ``SUPPORTS_DECISION``.
+    Support is ``SUPPORTS_DECISION`` plus a candidate or third reading.
+    ``TENTATIVE_SUPPORT`` is a preference, not support, so it cannot adopt a
+    partial span. The prose in ``visual_evidence`` is not consulted. An
+    unresolved decision supports nothing, even when its assessment says
+    ``SUPPORTS_DECISION``.
     """
 
     if decision.evidence_assessment != "SUPPORTS_DECISION":
