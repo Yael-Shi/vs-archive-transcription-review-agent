@@ -6,12 +6,21 @@ import ast
 import json
 from pathlib import Path
 
+import pytest
+
 from transcription_review_agent.bundling.publish import canonical_json
 from transcription_review_agent.review.controller import ReviewController
+from transcription_review_agent.bundling.hashing import sha256_bytes
+from transcription_review_agent.review.desktop_dispatch import transport_request_id
 from transcription_review_agent.review.desktop_e2e import (
     accept_desktop_first_pass,
+    authorize_desktop_first_pass_retry,
     main,
     register_desktop_first_pass,
+)
+from transcription_review_agent.review.errors import (
+    ReviewIntegrityError,
+    ReviewPolicyError,
 )
 from transcription_review_agent.review.models import (
     CoverageReport,
@@ -146,6 +155,126 @@ def test_registered_tasks_are_accepted_from_exact_fixture_bytes(tmp_path: Path) 
     assert status.finalized is False
     assert status.challenge_rounds == 0
     assert comparison.disputes
+
+
+def test_one_authorized_grok_retry_keeps_gpt_and_the_failed_attempt(
+    tmp_path: Path,
+) -> None:
+    controller, image = _controller(tmp_path)
+    registered = _register(tmp_path, controller)
+    gpt_request, grok_request = registered.work_requests
+    gpt_raw = _fixture(gpt_request, "BLUE HARBOR OPENS AT 42")
+    registered.queue.gpt.result_path.write_bytes(gpt_raw)
+    accepted = _accept(tmp_path, controller)
+    assert accepted.providers == {
+        "gpt": "SUCCEEDED",
+        "grok": "AWAITING_MANUAL_DISPATCH",
+    }
+    gpt_output = accepted.intake.gpt.review_output_path.read_bytes()
+    gpt_queue = (registered.queue.gpt.directory / "work_request.json").read_bytes()
+    image_before = registered.queue.grok.image_path.read_bytes()
+    assert image_before == image
+    evidence = tmp_path / "preservation" / "dispatch" / "first_pass" / "grok"
+    evidence.mkdir(parents=True)
+    raw_name = f"{transport_request_id(grok_request.task_id)}.raw.txt"
+    preserved = evidence / raw_name
+    preserved.write_bytes(b"malformed attempt one")
+    snapshot = preserved.read_bytes()
+    with pytest.raises(ReviewPolicyError, match="not authorized"):
+        authorize_desktop_first_pass_retry(
+            controller,
+            batch_id=BATCH_ID,
+            document_id=DOCUMENT_ID,
+            provider="grok",
+            queue_root=QUEUE,
+            authorized=False,
+            mount_root=_mount(tmp_path),
+        )
+    path = authorize_desktop_first_pass_retry(
+        controller,
+        batch_id=BATCH_ID,
+        document_id=DOCUMENT_ID,
+        provider="grok",
+        queue_root=QUEUE,
+        authorized=True,
+        mount_root=_mount(tmp_path),
+    )
+    retried = WorkRequest.model_validate_json(path.read_bytes())
+    assert retried.attempt == 2
+    assert retried.task_id.endswith(":grok:a2")
+    assert retried.task_id != grok_request.task_id
+    assert transport_request_id(retried.task_id) != transport_request_id(
+        grok_request.task_id
+    )
+    assert retried.output_relative_path == grok_request.output_relative_path
+    assert preserved.read_bytes() == snapshot
+    kept = (
+        controller.reviews_dir
+        / f"batch_{BATCH_ID}"
+        / "documents"
+        / f"document_{DOCUMENT_ID}"
+        / "first_pass"
+        / "attempts"
+        / "a01"
+        / "task"
+        / "work_request.json"
+    )
+    assert WorkRequest.model_validate_json(kept.read_bytes()).task_id == (
+        grok_request.task_id
+    )
+    assert accepted.intake.gpt.review_output_path.read_bytes() == gpt_output
+    assert sha256_bytes(gpt_output) == sha256_bytes(
+        accepted.intake.gpt.review_output_path.read_bytes()
+    )
+    assert (registered.queue.gpt.directory / "work_request.json").read_bytes() == (
+        gpt_queue
+    )
+    assert registered.queue.grok.image_path.read_bytes() == image_before
+    queued = WorkRequest.model_validate_json(
+        (registered.queue.grok.directory / "work_request.json").read_bytes()
+    )
+    assert queued.task_id == retried.task_id
+    status = controller.status(BATCH_ID, DOCUMENT_ID)
+    assert status.providers["gpt"] == "SUCCEEDED"
+    assert status.providers["grok"] == "AWAITING_MANUAL_DISPATCH"
+    sequence = status.ledger_sequence
+    again = authorize_desktop_first_pass_retry(
+        controller,
+        batch_id=BATCH_ID,
+        document_id=DOCUMENT_ID,
+        provider="grok",
+        queue_root=QUEUE,
+        authorized=True,
+        mount_root=_mount(tmp_path),
+    )
+    assert again.read_bytes() == path.read_bytes()
+    assert controller.status(BATCH_ID, DOCUMENT_ID).ledger_sequence == sequence
+    with pytest.raises(ReviewPolicyError, match="already succeeded"):
+        authorize_desktop_first_pass_retry(
+            controller,
+            batch_id=BATCH_ID,
+            document_id=DOCUMENT_ID,
+            provider="gpt",
+            queue_root=QUEUE,
+            authorized=True,
+            mount_root=_mount(tmp_path),
+        )
+    image_path = registered.queue.grok.image_path
+    original = image_path.read_bytes()
+    image_path.write_bytes(original + b"\x00")
+    try:
+        with pytest.raises(ReviewIntegrityError, match="sealed page"):
+            authorize_desktop_first_pass_retry(
+                controller,
+                batch_id=BATCH_ID,
+                document_id=DOCUMENT_ID,
+                provider="grok",
+                queue_root=QUEUE,
+                authorized=True,
+                mount_root=_mount(tmp_path),
+            )
+    finally:
+        image_path.write_bytes(original)
 
 
 def test_one_missing_provider_is_left_waiting(tmp_path: Path) -> None:

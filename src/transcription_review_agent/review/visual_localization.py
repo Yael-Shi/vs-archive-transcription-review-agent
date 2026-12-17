@@ -25,6 +25,11 @@ VISUAL_PROPOSAL_SCHEMA: Final = "dispute-visual-proposal-v1"
 METHOD_VERSION: Final = "visual-proposal-pilot-1"
 ProposalStatus = Literal["PROPOSED", "AMBIGUOUS", "NOT_FOUND", "ERROR"]
 ProposalMethod = Literal["MODEL_PROPOSAL", "UNEXECUTED"]
+# Stored on an ERROR proposal when a completed reply named one location and
+# that location was withheld. It is not a transport or parse failure.
+OCCURRENCE_WITHHELD_EXPLANATION: Final = (
+    "a unique box is not accepted when the disputed occurrence is not identified"
+)
 
 
 class ProposalProvenance(BaseModel):
@@ -41,13 +46,18 @@ class ProposalProvenance(BaseModel):
     human_marked: Literal[False] = False
 
 
+# ``rcv_`` is a historical human-review recovery subject. It is not a
+# comparison dispute id and it does not replace one.
+DISPUTE_ID_PATTERN = r"^(?:dsp|rcv)_[0-9a-f]{16}$"
+
+
 class VisualProposal(BaseModel):
     """One candidate. A model proposal cannot be stored as a human mark."""
 
     model_config = ConfigDict(extra="forbid")
 
     candidate_id: str = Field(pattern=r"^lc_[0-9a-f]{20}$")
-    dispute_id: str = Field(pattern=r"^dsp_[0-9a-f]{16}$")
+    dispute_id: str = Field(pattern=DISPUTE_ID_PATTERN)
     document_id: int = Field(ge=1)
     page_id: str = Field(min_length=1)
     page_image_sha256: str = Field(pattern=SHA256_PATTERN)
@@ -90,6 +100,18 @@ class VisualProposal(BaseModel):
                 raise ValueError("a proposal repeats the same box")
             seen.add(key)
         return self
+
+
+def proposal_withheld_for_uncertain_occurrence(proposal: VisualProposal) -> bool:
+    """True when a completed unique location was withheld for occurrence identity.
+
+    ERROR is also used for a failed request. Only the stored explanation
+    distinguishes the two. A missing explanation stays a technical failure.
+    """
+
+    if proposal.status != "ERROR" or proposal.boxes:
+        return False
+    return OCCURRENCE_WITHHELD_EXPLANATION in (proposal.explanation or "")
 
 
 class VisualProposalSidecar(BaseModel):

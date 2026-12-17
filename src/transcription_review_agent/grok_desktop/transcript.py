@@ -182,6 +182,80 @@ def judge_turn(poll: dict[str, Any], agent_id: str) -> tuple[str, str]:
     return "idle", ""
 
 
+def attribution_snapshot(poll: dict[str, Any]) -> str:
+    """Bounded attribution evidence for one request. No reply text."""
+
+    def flag(name: str) -> str:
+        return "true" if poll.get(name) is True else "false"
+
+    def count(name: str) -> str:
+        value = poll.get(name)
+        if isinstance(value, bool) or not isinstance(value, int):
+            return "absent"
+        if value < 0 or value > 1_000_000:
+            return "absent"
+        return str(value)
+
+    chars = poll.get("replyChars")
+    shown = (
+        chars
+        if isinstance(chars, int)
+        and not isinstance(chars, bool)
+        and 0 <= chars <= 10_000_000
+        else "absent"
+    )
+    text = ";".join(
+        (
+            f"attribution={str(poll.get('attribution') or '')[:40]}",
+            f"replyStructure={str(poll.get('replyStructure') or '')[:40]}",
+            f"sandMessageCount={count('sandMessageCount')}",
+            f"sandTranscriptRowCount={count('sandTranscriptRowCount')}",
+            f"dataRowKeyCount={count('dataRowKeyCount')}",
+            f"markerInBody={flag('markerInBody')}",
+            f"activeAgent={str(poll.get('activeAgent') or '')[:80]}",
+            f"streaming={flag('streaming')}",
+            f"pending={flag('pending')}",
+            f"failed={flag('failed')}",
+            f"busy={flag('busy')}",
+            f"replyChars={shown}",
+        )
+    )
+    return text[:500]
+
+
+def completed_replies(poll: dict[str, Any]) -> list[str] | None:
+    """Assistant bodies after the tagged user turn.
+
+    ``None`` means the prose could not be read. An empty list means no
+    assistant message is present yet. One message and several messages are
+    both readable. A poll from an older caller may omit ``replies`` and
+    carry the single body in ``reply``.
+    """
+
+    structure = poll.get("replyStructure")
+    if structure == "inconclusive":
+        return None
+    if structure == "absent":
+        return []
+    if structure not in {"prose", "messages"}:
+        return None
+    replies = poll.get("replies")
+    if isinstance(replies, list):
+        if not all(isinstance(item, str) for item in replies):
+            return None
+        if structure == "prose" and len(replies) > 1:
+            return None
+        if structure == "messages" and len(replies) < 2:
+            return None
+        return replies
+    if structure == "prose":
+        reply = poll.get("reply")
+        if isinstance(reply, str) and reply != "":
+            return [reply]
+        return []
+    return None
+
+
 def _turn_settled(poll: dict[str, Any]) -> bool:
     """True when this turn's renderer signals show generation has ended.
 
@@ -193,10 +267,8 @@ def _turn_settled(poll: dict[str, Any]) -> bool:
     is not settled. Missing flags are not treated as false.
     """
 
-    if poll.get("replyStructure") != "prose":
-        return False
-    reply = poll.get("reply")
-    if not isinstance(reply, str) or reply == "":
+    replies = completed_replies(poll)
+    if not replies or any(reply == "" for reply in replies):
         return False
     for name in ("streaming", "pending", "failed", "busy"):
         if poll.get(name) is not False:
@@ -683,7 +755,7 @@ def poll_expression(agent_id: str, request_id: str) -> str:
         " const text = inlineText(child); if (text == null) return null; blocks.push(text); continue; }"
         " return null; } if (!flush()) return null; return blocks; };"
         " const proseText = (root) => { const blocks = blocksOf(root); return blocks == null ? null : blocks.join('\\n\\n'); };"
-        " let states = []; let unrelated = []; let reply = ''; let truncated = false;"
+        " let states = []; let unrelated = []; let reply = ''; let replies = []; let truncated = false;"
         " let replyChars = 0; let replyStructure = 'absent';"
         " let streaming = false; let pending = false; let failed = false; let busy = false;"
         " if (user.length === 1) {"
@@ -719,17 +791,30 @@ def poll_expression(agent_id: str, request_id: str) -> str:
         " && !el.hasAttribute('data-grok-state') && !el.classList.contains('sand-activity-line')"
         " && !el.classList.contains('sand-activity-mark') && !el.hasAttribute('data-activity'));"
         " streaming = assistants.some(el => el.hasAttribute('aria-label'));"
-        " if (assistants.length > 1) replyStructure = 'inconclusive';"
-        " else if (assistants.length === 1) {"
-        " const prose = Array.from(assistants[0].querySelectorAll('.sand-message-prose')).filter(el => !chrome(el));"
-        " if (prose.length !== 1) replyStructure = 'inconclusive';"
-        " else { const full = proseText(prose[0]);"
-        " if (full == null) replyStructure = 'inconclusive';"
-        " else { replyChars = full.length; replyStructure = 'prose';"
-        " if (full.length > limit) truncated = true; else reply = full; } } } }"
+        " let unreadable = false; replies = [];"
+        " for (const assistant of assistants) {"
+        " const prose = Array.from(assistant.querySelectorAll('.sand-message-prose')).filter(el => !chrome(el));"
+        " if (prose.length !== 1) { unreadable = true; break; }"
+        " const full = proseText(prose[0]);"
+        " if (full == null) { unreadable = true; break; }"
+        " replies.push(full); }"
+        " if (unreadable) replyStructure = 'inconclusive';"
+        " else if (replies.length === 0) replyStructure = 'absent';"
+        " else if (replies.some(text => text.length > limit)) {"
+        " truncated = true; replyChars = replies.reduce((sum, text) => sum + text.length, 0); replies = []; }"
+        " else if (replies.length === 1) {"
+        " reply = replies[0]; replyChars = reply.length; replyStructure = 'prose'; }"
+        " else { replyChars = replies.reduce((sum, text) => sum + text.length, 0);"
+        " replyStructure = 'messages'; } }"
         " else unrelated = all.flatMap(stateValues).slice(0, 8);"
+        " const sandMessageCount = document.querySelectorAll('.sand-message').length;"
+        " const sandTranscriptRowCount = document.querySelectorAll('.sand-transcript-row').length;"
+        " const dataRowKeyCount = document.querySelectorAll('[data-row-key]').length;"
+        " const markerInBody = !!(document.body && String(document.body.textContent || '').indexOf(tag) >= 0);"
         " return {userHits: user.length, activeAgent: activeAgent, agentMatch: activeAgent === agentId,"
         " attribution: attribution, replyStructure: replyStructure,"
-        " states: states, unrelatedStates: unrelated, reply: reply, truncated: truncated,"
+        " sandMessageCount: sandMessageCount, sandTranscriptRowCount: sandTranscriptRowCount,"
+        " dataRowKeyCount: dataRowKeyCount, markerInBody: markerInBody,"
+        " states: states, unrelatedStates: unrelated, reply: reply, replies: replies, truncated: truncated,"
         " replyChars: replyChars, streaming: streaming, pending: pending, failed: failed, busy: busy}; })()"
     )

@@ -22,6 +22,9 @@ from typing import BinaryIO, Callable, Final, Literal, Mapping, Protocol, Sequen
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
+from transcription_review_agent.codex_desktop.execution_boundary import (
+    require_desktop_dispatch_containment,
+)
 from transcription_review_agent.bundling.hashing import sha256_bytes, sha256_text
 from transcription_review_agent.bundling.publish import canonical_json
 from transcription_review_agent.config import FORBIDDEN_WRITE_ROOTS
@@ -954,14 +957,27 @@ def codex_exec_argv(
     *,
     executable: Path,
     image: Path,
-    schema_path: Path,
+    schema_path: Path | None,
     last_message: Path,
     prompt: str,
     path_for_tool: Callable[[Path], str],
+    prompt_via_stdin: bool = False,
 ) -> list[str]:
-    """One ephemeral exec. No resume, no model override, no reference file."""
+    """One ephemeral exec. No resume, no model override, no reference file.
 
-    return [
+    ``--output-schema`` is included only when ``schema_path`` is a JSON Schema
+    file. The first-pass ``output_schema.json`` is a prose contract, so image
+    transcription passes ``None`` and validates the last message locally.
+    ``-o`` is the existing last-message flag (documented as
+    ``--output-last-message``).
+
+    Installed ``codex exec --help`` says the positional prompt is the
+    instruction text, and ``-`` reads those instructions from stdin. Image
+    transcription uses ``-`` so the prompt is not a filename and is not split
+    across the command line. This function does not launch Codex.
+    """
+
+    argv = [
         str(executable),
         "-a",
         "never",
@@ -976,12 +992,12 @@ def codex_exec_argv(
         "read-only",
         "-i",
         path_for_tool(image),
-        "--output-schema",
-        path_for_tool(schema_path),
-        "-o",
-        path_for_tool(last_message),
-        prompt,
     ]
+    if schema_path is not None:
+        argv.extend(["--output-schema", path_for_tool(schema_path)])
+    argv.extend(["-o", path_for_tool(last_message)])
+    argv.append("-" if prompt_via_stdin else prompt)
+    return argv
 
 
 class CodexCliRunner:
@@ -1003,6 +1019,7 @@ class CodexCliRunner:
         self.stage_root = stage_root
 
     def run(self, call: ModelCall) -> ModelResponse:
+        require_desktop_dispatch_containment()
         schema_path = self.output_dir / "model_output_schema.json"
         if not schema_path.is_file():
             raise LocalizationRunError("model output schema is missing")
@@ -1068,6 +1085,87 @@ class CodexCliRunner:
         finally:
             if owned_stage is not None:
                 _remove_owned_stage(owned_stage, owned_stage.parent)
+
+    def run_staged_image(
+        self,
+        *,
+        image: Path,
+        prompt: str,
+        cwd: Path,
+        last_message: Path,
+        schema_path: Path | None,
+        codex_home: Path,
+    ) -> ModelResponse:
+        """Run one exec with ``cwd`` as its working directory.
+
+        The image must already live in that directory. The last-message file
+        stays outside it. There is no second attempt and no Windows restage.
+        """
+
+        require_desktop_dispatch_containment()
+        if last_message.exists():
+            raise LocalizationRunError("refusing to overwrite a model response")
+        resolved_cwd = cwd.expanduser().resolve()
+        resolved_image = image.expanduser().resolve()
+        resolved_message = last_message.expanduser().resolve()
+        if not resolved_cwd.is_dir():
+            raise ReviewPathError("codex working directory is not a directory")
+        if resolved_cwd not in resolved_image.parents:
+            raise ReviewPathError("codex image is outside its working directory")
+        if resolved_message == resolved_cwd or resolved_cwd in resolved_message.parents:
+            raise ReviewPathError(
+                "codex last message must stay outside the working directory"
+            )
+        prompt_bytes = prompt.encode("utf-8")
+        argv = codex_exec_argv(
+            executable=self.executable,
+            image=resolved_image,
+            schema_path=schema_path,
+            last_message=resolved_message,
+            prompt=prompt,
+            path_for_tool=self.path_for_tool,
+            prompt_via_stdin=True,
+        )
+        ident = resolved_message.stem
+        calls = resolved_message.parent
+        _create_new(
+            calls / f"{ident}.argv.txt", ("\n".join(argv) + "\n").encode("utf-8")
+        )
+        _create_new(calls / f"{ident}.stdin", prompt_bytes)
+        try:
+            completed = _run_bounded_process(
+                argv,
+                timeout=self.timeout_seconds,
+                cwd=resolved_cwd,
+                stdin=prompt_bytes,
+                env=_image_child_env(self.executable, codex_home),
+            )
+        except subprocess.TimeoutExpired as exc:
+            _store_streams(
+                calls,
+                ident,
+                _bounded_bytes(getattr(exc, "stdout", None)),
+                _bounded_bytes(getattr(exc, "stderr", None)),
+            )
+            raise LocalizationRunError(
+                f"codex exec timed out after {self.timeout_seconds} seconds"
+            ) from exc
+        except BoundedCaptureError as exc:
+            _store_streams(calls, ident, exc.stdout, exc.stderr)
+            raise LocalizationRunError(
+                "codex output exceeded the capture limit"
+            ) from exc
+        _store_streams(calls, ident, completed.stdout, completed.stderr)
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", errors="replace")
+            raise LocalizationRunError(f"codex exec failed: {_clip(detail)}")
+        if not resolved_message.is_file():
+            raise LocalizationRunError("codex exec wrote no final message")
+        return ModelResponse(
+            text=decode_model_payload(_read_bounded_file(resolved_message)),
+            model_id=_model_id_from_events(completed.stdout),
+            tool="codex-exec",
+        )
 
 
 def write_reference_files(
@@ -1912,26 +2010,49 @@ def _capture_staged_message(
     _create_new(last_message, message_for_tool.read_bytes())
 
 
+def _image_child_env(executable: Path, codex_home: Path) -> dict[str, str]:
+    """Environment for one image-transcription child. The parent is unchanged."""
+
+    env = dict(os.environ)
+    home = codex_home.expanduser().resolve()
+    if _windows_executable(executable):
+        env["CODEX_HOME"] = _windows_path(home)
+    else:
+        env["CODEX_HOME"] = str(home)
+    return env
+
+
 def _run_bounded_process(
-    argv: Sequence[str], *, timeout: int, cwd: Path
+    argv: Sequence[str],
+    *,
+    timeout: int,
+    cwd: Path,
+    stdin: bytes | None = None,
+    env: Mapping[str, str] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run one process and keep only a bounded prefix of each stream.
 
     There is no second attempt. Output past the limit kills the process.
+    ``stdin`` is written once and closed. ``None`` leaves stdin closed, which
+    is the localization path. Image transcription passes the prompt bytes.
     """
 
     process = subprocess.Popen(
         list(argv),
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.PIPE if stdin is not None else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         cwd=cwd,
+        env=None if env is None else dict(env),
     )
     stdout_stream = process.stdout
     stderr_stream = process.stderr
     if stdout_stream is None or stderr_stream is None:
         _stop_process(process)
         raise LocalizationRunError("codex output pipes were not opened")
+    if stdin is not None and process.stdin is None:
+        _stop_process(process)
+        raise LocalizationRunError("codex stdin pipe was not opened")
     stdout = bytearray()
     stderr = bytearray()
     overflow = threading.Event()
@@ -1951,10 +2072,31 @@ def _run_bounded_process(
                 return
             sink.extend(chunk)
 
-    threads = (
+    def write_stdin(stream: BinaryIO, payload: bytes) -> None:
+        try:
+            view = memoryview(payload)
+            while view:
+                written = stream.write(view)
+                if written <= 0:
+                    return
+                view = view[written:]
+            stream.flush()
+        except (BrokenPipeError, OSError):
+            return
+        finally:
+            stream.close()
+
+    threads = [
         threading.Thread(target=read_stream, args=(stdout_stream, stdout), daemon=True),
         threading.Thread(target=read_stream, args=(stderr_stream, stderr), daemon=True),
-    )
+    ]
+    if stdin is not None:
+        assert process.stdin is not None
+        threads.append(
+            threading.Thread(
+                target=write_stdin, args=(process.stdin, stdin), daemon=True
+            )
+        )
     for thread in threads:
         thread.start()
     deadline = time.monotonic() + timeout

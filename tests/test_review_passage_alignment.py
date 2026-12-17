@@ -139,8 +139,8 @@ def _render(
 def test_vineyard_overlap_is_one_passage_and_keeps_both_name_lists() -> None:
     from transcription_review_agent.review.align import _Piece
 
-    left_piece = _Piece("gpt", VINEYARD_GPT, 0)
-    right_piece = _Piece("grok", VINEYARD_GROK, 0)
+    left_piece = _Piece("gpt", "gpt-line", VINEYARD_GPT, 0)
+    right_piece = _Piece("grok", "grok-line", VINEYARD_GROK, 0)
     similarity = _similarity(left_piece, right_piece)
     assert similarity < 0.62
 

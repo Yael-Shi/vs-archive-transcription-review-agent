@@ -107,13 +107,13 @@ def test_generated_challenge_example_matches_the_validation_model(
     }
     assert required <= set(example)
     assert set(schema["required_top_level_fields"]) >= required
-    assert schema["round_contract"] == "EVIDENCE_BOUND_V1"
+    assert schema["round_contract"] == "EVIDENCE_BOUND_V2"
     assert "evidence_ref" in schema["decisions"]["fields"]
     assert "evidence_assessment" in schema["decisions"]["fields"]
     instructions = (task / "instructions_gpt.txt").read_text(encoding="utf-8")
     assert (
         instructions
-        == _instructions("challenge", challenge_contract="EVIDENCE_BOUND_V1")
+        == _instructions("challenge", challenge_contract="EVIDENCE_BOUND_V2")
         + _grouped_challenge_note()
     )
     assert "provider_interface" in instructions
@@ -137,7 +137,7 @@ def test_generated_challenge_example_matches_the_validation_model(
     ]
     assert all(item.evidence_ref is not None for item in model.decisions)
     assert all(item.evidence_assessment == "INSUFFICIENT" for item in model.decisions)
-    assert _schema_text("challenge", challenge_contract="EVIDENCE_BOUND_V1") == (
+    assert _schema_text("challenge", challenge_contract="EVIDENCE_BOUND_V2") == (
         task / "output_schema.json"
     ).read_text(encoding="utf-8")
 
@@ -351,7 +351,7 @@ def test_recovery_preserves_selection_rejection_and_the_other_provider(
     current = _document(controller).challenge_rounds[0]
     assert current.selected_dispute_ids == selected_ids
     assert current.selection_comparison_sha256 == selection_hash
-    assert current.challenge_contract == contract == "EVIDENCE_BOUND_V1"
+    assert current.challenge_contract == contract == "EVIDENCE_BOUND_V2"
     assert current.round_index == 1
     assert len(_document(controller).challenge_rounds) == 1
     assert (_root(controller) / "comparison" / "comparison.json").read_bytes() == (
@@ -457,17 +457,18 @@ def test_recovery_is_refused_after_closure_or_a_second_rejection(
     controller.record_failure(
         BATCH_ID, DOCUMENT_ID, "grok", kind="quota", stage="challenge"
     )
-    controller.close_challenge(
-        BATCH_ID,
-        DOCUMENT_ID,
-        mode="PROVIDER_TERMINAL_FAILURE",
-        reason="The challenge round ended without a usable provider result.",
+    from test_review_challenge_closure import _close, _finalize
+
+    _close(
+        controller,
+        "PROVIDER_TERMINAL_FAILURE",
+        "The challenge round ended without a usable provider result.",
     )
     with pytest.raises(ReviewPolicyError, match="closed"):
         controller.recover_invalid_output(
             BATCH_ID, DOCUMENT_ID, "gpt", stage="challenge"
         )
-    controller.finalize(BATCH_ID, DOCUMENT_ID)
+    _finalize(controller)
     with pytest.raises(ReviewPolicyError, match="finalized"):
         controller.recover_invalid_output(
             BATCH_ID, DOCUMENT_ID, "gpt", stage="challenge"
@@ -959,7 +960,7 @@ def test_historical_task_recovers_without_changing_the_selection(
     assert _document(controller).challenge_rounds[0].selected_dispute_ids == frozen
     assert (
         _document(controller).challenge_rounds[0].challenge_contract
-        == "EVIDENCE_BOUND_V1"
+        == "EVIDENCE_BOUND_V2"
     )
     _deliver(controller, recovered)
     controller.accept(BATCH_ID, DOCUMENT_ID, "gpt", stage="challenge")

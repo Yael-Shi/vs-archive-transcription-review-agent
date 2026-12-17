@@ -100,6 +100,8 @@ def stage_dir_name(stage: str, round_index: int) -> str:
         if round_index < 1:
             raise ReviewPathError("challenge rounds start at 1")
         return f"challenge_round_{round_index:02d}"
+    if stage == "localization":
+        return "localization"
     raise ReviewPathError(f"unknown stage {stage}")
 
 

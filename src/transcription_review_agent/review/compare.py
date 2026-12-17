@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from typing import Literal
 
 from transcription_review_agent.bundling.hashing import sha256_text
 from transcription_review_agent.review.align import align_page_regions
@@ -25,8 +26,19 @@ from transcription_review_agent.review.models import (
     RegionAlignment,
 )
 
+from transcription_review_agent.review.representation import (
+    phrase_occurs,
+    require_consistent_representation,
+)
+from transcription_review_agent.review.typography import canonicalize_typography
+
 _WORD = re.compile(r"\w+", flags=re.UNICODE)
 _SPACE = re.compile(r"\s+")
+# Marks that touch the recorded note text. They identify an occurrence.
+# They do not show that the reading of the handwriting is correct.
+_DIPLOMATIC_MARKS = set("^⟦⟧[]⟨⟩")
+_UNBOUND = object()
+_Binding = Literal["linked", "unlinked"]
 _MONTHS = {
     "january",
     "february",
@@ -71,6 +83,8 @@ def compare_transcriptions(
         raise ValueError("provider files are not from the same document")
     if gpt.source_bundle_sha256 != grok.source_bundle_sha256:
         raise ValueError("provider files do not share a source bundle hash")
+    require_consistent_representation(gpt)
+    require_consistent_representation(grok)
 
     gpt_pages = {page.page_id: page for page in gpt.pages}
     grok_pages = {page.page_id: page for page in grok.pages}
@@ -83,7 +97,6 @@ def compare_transcriptions(
     alignments: list[RegionAlignment] = []
     originals: list[PageOriginals] = []
     unresolved_pages: list[str] = []
-
     for page_id in page_ids:
         left = gpt_pages.get(page_id)
         right = grok_pages.get(page_id)
@@ -118,6 +131,7 @@ def compare_transcriptions(
         alignments.extend(page_alignments)
         disputes.extend(_compare_page(left, right, page_alignments))
 
+    _finalize_dispute_ids(disputes)
     disputes.sort(
         key=lambda item: (
             DISPUTE_PRIORITY[item.category],
@@ -195,11 +209,12 @@ def _compare_page(
             )
         )
     seen_notes: set[tuple[str, str, str]] = set()
+    bindings = _note_occurrence_bindings(left, right, alignments)
     for alignment in alignments:
         if alignment.kind == "missing":
             found.append(
                 _dispute(
-                    DisputeCategory.MISSING_CONTENT,
+                    _unmatched_category(alignment, alignments, left, right),
                     left.page_id,
                     alignment.gpt_region_ids[0]
                     if alignment.gpt_region_ids
@@ -212,10 +227,13 @@ def _compare_page(
                     alignment.grok_text,
                     gpt_region_ids=list(alignment.gpt_region_ids),
                     grok_region_ids=list(alignment.grok_region_ids),
+                    alignment_id=alignment.alignment_id,
+                    binding="linked",
                 )
             )
             continue
-        found.extend(_compare_span(left, right, alignment, seen_notes))
+        found.extend(_compare_span(left, right, alignment, seen_notes, bindings))
+    found.extend(_unresolved_note_disputes(left, right, bindings))
     return _collapse_complementary_page_numerals(found)
 
 
@@ -224,27 +242,36 @@ def _compare_span(
     right_page: PageTranscription,
     alignment: RegionAlignment,
     seen_notes: set[tuple[str, str, str]],
+    bindings: dict[tuple[str, str, str], str | None],
 ) -> list[Dispute]:
     """Compare the lines in one alignment span, not the rest of their regions."""
 
     found: list[Dispute] = []
     left_text = alignment.gpt_text
     right_text = alignment.grok_text
-    left_words = _words(left_text)
-    right_words = _words(right_text)
+    # Equivalence uses the canonical punctuation copy. The dispute stores
+    # the raw provider strings, so evidence and dispute ids stay on the
+    # original readings.
+    left_cmp = canonicalize_typography(left_text)
+    right_cmp = canonicalize_typography(right_text)
+    left_words = _words(left_cmp)
+    right_words = _words(right_cmp)
     region_ids = set(alignment.gpt_region_ids) | set(alignment.grok_region_ids)
     region_id = (
         alignment.gpt_region_ids[0]
         if alignment.gpt_region_ids
         else (alignment.grok_region_ids[0] if alignment.grok_region_ids else None)
     )
-    surface_only = _same_diplomatic_surface(left_text, right_text)
+    surface_only = _same_diplomatic_surface(left_cmp, right_cmp)
     substantive_span = False
-    if surface_only and (
-        left_words != right_words or _skeleton(left_text) != _skeleton(right_text)
+    if (
+        left_cmp != right_cmp
+        and surface_only
+        and (left_words != right_words or _skeleton(left_cmp) != _skeleton(right_cmp))
     ):
-        # Case, spacing, punctuation, and quote glyphs. Letters, digits, and
-        # accents still differ in _diplomatic_surface, so they are not folded here.
+        # Case, spacing, and punctuation that the canonical mapping does not
+        # unify. Letters, digits, and accents still differ in
+        # _diplomatic_surface, so they are not folded here.
         found.append(
             _span_dispute(
                 DisputeCategory.PUNCTUATION,
@@ -255,12 +282,12 @@ def _compare_span(
                 right_text,
             )
         )
-    elif not surface_only and left_words != right_words:
+    elif left_cmp != right_cmp and not surface_only and left_words != right_words:
         category = _classify_word_diff(
             left_page,
             right_page,
-            _span_lines(left_text),
-            _span_lines(right_text),
+            _span_lines(left_cmp),
+            _span_lines(right_cmp),
             left_words,
             right_words,
             region_ids,
@@ -271,7 +298,11 @@ def _compare_span(
             )
         )
         substantive_span = category in CHALLENGEABLE_CATEGORIES
-    elif not surface_only and _skeleton(left_text) != _skeleton(right_text):
+    elif (
+        left_cmp != right_cmp
+        and not surface_only
+        and _skeleton(left_cmp) != _skeleton(right_cmp)
+    ):
         found.append(
             _span_dispute(
                 DisputeCategory.PUNCTUATION,
@@ -287,12 +318,13 @@ def _compare_span(
             left_page,
             right_page,
             region_id,
-            region_ids,
             left_text,
             right_text,
             seen_notes,
             list(alignment.gpt_region_ids),
             list(alignment.grok_region_ids),
+            alignment.alignment_id,
+            bindings,
             record_cancellation=not substantive_span,
         )
     )
@@ -315,6 +347,8 @@ def _span_dispute(
         right_text,
         gpt_region_ids=list(alignment.gpt_region_ids),
         grok_region_ids=list(alignment.grok_region_ids),
+        alignment_id=alignment.alignment_id,
+        binding="linked",
     )
 
 
@@ -361,12 +395,13 @@ def _apparatus_disputes(
     left_page: PageTranscription,
     right_page: PageTranscription,
     region_id: str | None,
-    region_ids: set[str],
     left_span: str,
     right_span: str,
     seen_notes: set[tuple[str, str, str]],
     gpt_region_ids: list[str],
     grok_region_ids: list[str],
+    alignment_id: str,
+    bindings: dict[tuple[str, str, str], str | None],
     *,
     record_cancellation: bool,
 ) -> list[Dispute]:
@@ -377,13 +412,29 @@ def _apparatus_disputes(
     )
     found: list[Dispute] = []
     for left_notes, right_notes, cancellation in pairs:
+        # Region ids are provider-local. The same string in both files is
+        # not one region, so each note is matched only to its owner's ids.
         left_text = _notes_for_span(
-            left_notes, region_ids, left_span, seen_notes, "gpt"
+            left_notes,
+            set(gpt_region_ids),
+            left_span,
+            seen_notes,
+            "gpt",
+            alignment_id,
+            bindings,
         )
         right_text = _notes_for_span(
-            right_notes, region_ids, right_span, seen_notes, "grok"
+            right_notes,
+            set(grok_region_ids),
+            right_span,
+            seen_notes,
+            "grok",
+            alignment_id,
+            bindings,
         )
         if left_text == right_text:
+            continue
+        if canonicalize_typography(left_text) == canonicalize_typography(right_text):
             continue
         if (
             cancellation
@@ -400,6 +451,8 @@ def _apparatus_disputes(
                 right_text,
                 gpt_region_ids=gpt_region_ids,
                 grok_region_ids=grok_region_ids,
+                alignment_id=alignment_id,
+                binding="linked",
             )
         )
     return found
@@ -496,7 +549,14 @@ def _collapse_complementary_page_numerals(found: list[Dispute]) -> list[Dispute]
 
 
 def _page_numeral_key(item: Dispute) -> str | None:
-    if item.category is not DisputeCategory.MISSING_CONTENT:
+    # A one-sided numeral can be an omission, an unmatched neighbor, or an
+    # ambiguous recurrence. The complementary-numeral merge only needs the
+    # one-sided digit text; it does not treat that text as a confirmed omission.
+    if item.category not in {
+        DisputeCategory.MISSING_CONTENT,
+        DisputeCategory.UNALIGNED_TEXT,
+        DisputeCategory.AMBIGUOUS_ASSOCIATION,
+    }:
         return None
     left = item.gpt_text.strip()
     right = item.grok_text.strip()
@@ -558,8 +618,16 @@ def _notes_for_span(
     span: str,
     seen_notes: set[tuple[str, str, str]],
     side: str,
+    alignment_id: str,
+    bindings: dict[tuple[str, str, str], str | None],
 ) -> str:
-    """Keep a note on the one span that contains it, so a long region is not repeated."""
+    """Keep one owner's note on the occurrence the evidence identifies.
+
+    ``region_ids`` are that provider's ids for this span. A raw id that also
+    occurs in the other provider's transcription does not qualify the note.
+    A repeated token is not enough. The note is selected only on the span
+    ``bindings`` names. ``seen_notes`` keeps that note off later spans.
+    """
 
     chosen: list[str] = []
     for note in notes:
@@ -568,11 +636,178 @@ def _notes_for_span(
         key = (side, note.region_id, note.text)
         if key in seen_notes:
             continue
-        if note.text.strip() and not _note_words_in(span, note.text):
+        if not note.text.strip():
+            seen_notes.add(key)
+            chosen.append(note.text)
+            continue
+        target = bindings.get(key, _UNBOUND)
+        if target is _UNBOUND or target != alignment_id:
+            continue
+        if not _note_words_in(span, note.text):
             continue
         seen_notes.add(key)
         chosen.append(note.text)
     return "\n".join(chosen)
+
+
+def _note_occurrence_bindings(
+    left: PageTranscription,
+    right: PageTranscription,
+    alignments: list[RegionAlignment],
+) -> dict[tuple[str, str, str], str | None]:
+    """Map each note to one alignment id, or None when no occurrence is safe.
+
+    One diplomatic mark adjacent to the note selects that span even when the
+    same token also occurs unmarked. Several marks, a mark that disagrees
+    with another span where only this provider has the note words, or several
+    unmarked occurrences select nothing. A missing mark is not replaced by
+    the first token.
+    """
+
+    bindings: dict[tuple[str, str, str], str | None] = {}
+    sides = (
+        ("gpt", left, "gpt_region_ids", "gpt_text"),
+        ("grok", right, "grok_region_ids", "grok_text"),
+    )
+    for side, page, id_name, text_name in sides:
+        notes = [*page.cancellations, *page.insertions, *page.marginal_notes]
+        for note in notes:
+            if not note.text.strip():
+                continue
+            candidates: list[str] = []
+            marked: list[str] = []
+            # The other side lacks the note words. That is textual evidence,
+            # and it conflicts with a mark on a different span.
+            textual: list[str] = []
+            other_name = "grok_text" if side == "gpt" else "gpt_text"
+            for alignment in alignments:
+                if note.region_id not in getattr(alignment, id_name):
+                    continue
+                span = getattr(alignment, text_name)
+                if not _note_words_in(span, note.text):
+                    continue
+                candidates.append(alignment.alignment_id)
+                if _marked_occurrence(span, note.text):
+                    marked.append(alignment.alignment_id)
+                if not _note_words_in(getattr(alignment, other_name), note.text):
+                    textual.append(alignment.alignment_id)
+            key = (side, note.region_id, note.text)
+            mark_conflicts = len(marked) == 1 and any(
+                item != marked[0] for item in textual
+            )
+            if mark_conflicts or len(marked) > 1:
+                # Several marks, or a mark that disagrees with another span
+                # where only this provider has the note words.
+                bindings[key] = None
+            elif len(marked) == 1:
+                bindings[key] = marked[0]
+            elif len(candidates) > 1:
+                bindings[key] = None
+            elif len(candidates) == 1:
+                bindings[key] = candidates[0]
+    return bindings
+
+
+def _marked_occurrence(span: str, note: str) -> bool:
+    """True when a diplomatic mark is immediately beside the note text."""
+
+    raw = note.strip()
+    if not raw or not _note_words_in(span, note):
+        return False
+    start = 0
+    while True:
+        index = span.find(raw, start)
+        if index < 0:
+            return False
+        before = span[index - 1] if index else ""
+        after_index = index + len(raw)
+        after = span[after_index] if after_index < len(span) else ""
+        if before in _DIPLOMATIC_MARKS or after in _DIPLOMATIC_MARKS:
+            return True
+        start = after_index
+
+
+def _unresolved_note_disputes(
+    left: PageTranscription,
+    right: PageTranscription,
+    bindings: dict[tuple[str, str, str], str | None],
+) -> list[Dispute]:
+    """Keep a note whose occurrence cannot be chosen, without choosing one.
+
+    The dispute names the note's own region only. It does not borrow an
+    aligned span. Equal note text on both sides is still not a disagreement.
+    """
+
+    found: list[Dispute] = []
+    groups = (
+        (left.cancellations, right.cancellations),
+        (left.insertions, right.insertions),
+        (left.marginal_notes, right.marginal_notes),
+    )
+    for left_notes, right_notes in groups:
+        left_open = _ambiguous_notes(left_notes, "gpt", bindings)
+        right_open = _ambiguous_notes(right_notes, "grok", bindings)
+        used: set[int] = set()
+        for note in left_open:
+            match = _matching_note(note, right_open, used)
+            if match is not None:
+                used.add(match)
+                continue
+            found.append(
+                _dispute(
+                    DisputeCategory.CANCELLATION_OR_INSERTION,
+                    left.page_id,
+                    note.region_id,
+                    note.text,
+                    "",
+                    gpt_region_ids=[note.region_id],
+                    grok_region_ids=[],
+                )
+            )
+        for index, note in enumerate(right_open):
+            if index in used:
+                continue
+            found.append(
+                _dispute(
+                    DisputeCategory.CANCELLATION_OR_INSERTION,
+                    left.page_id,
+                    note.region_id,
+                    "",
+                    note.text,
+                    gpt_region_ids=[],
+                    grok_region_ids=[note.region_id],
+                )
+            )
+    return found
+
+
+def _ambiguous_notes(
+    notes: list[ApparatusNote],
+    side: str,
+    bindings: dict[tuple[str, str, str], str | None],
+) -> list[ApparatusNote]:
+    chosen: list[ApparatusNote] = []
+    seen: set[tuple[str, str, str]] = set()
+    for note in notes:
+        key = (side, note.region_id, note.text)
+        if key in seen or bindings.get(key, _UNBOUND) is not None:
+            continue
+        seen.add(key)
+        chosen.append(note)
+    return chosen
+
+
+def _matching_note(
+    note: ApparatusNote, others: list[ApparatusNote], used: set[int]
+) -> int | None:
+    for index, other in enumerate(others):
+        if index in used:
+            continue
+        if other.text == note.text or canonicalize_typography(
+            other.text
+        ) == canonicalize_typography(note.text):
+            return index
+    return None
 
 
 def _note_words_in(span: str, note: str) -> bool:
@@ -592,6 +827,157 @@ def _coverage_text(page: PageTranscription) -> str:
     return f"coverage_complete={page.coverage.coverage_complete}; inaccessible={inaccessible}"
 
 
+def dispute_identity_text(
+    *,
+    category: str,
+    page_id: str,
+    region_id: str | None,
+    alignment_id: str | None,
+    gpt_region_ids: list[str],
+    grok_region_ids: list[str],
+    gpt_text: str,
+    grok_text: str,
+    occurrence: int,
+) -> str:
+    """Extended id material used when the legacy key occurs more than once.
+
+    A dispute whose legacy key is unique keeps the historical hash and does
+    not use this string. A later reader must not recompute a stored id.
+    """
+
+    return "|".join(
+        (
+            category,
+            page_id,
+            region_id or "",
+            alignment_id or "",
+            ",".join(gpt_region_ids),
+            ",".join(grok_region_ids),
+            gpt_text,
+            grok_text,
+            str(occurrence),
+        )
+    )
+
+
+def _unmatched_category(
+    alignment: RegionAlignment,
+    alignments: list[RegionAlignment],
+    left: PageTranscription,
+    right: PageTranscription,
+) -> DisputeCategory:
+    """Classify one unmatched span without calling it an omission by default.
+
+    A gap that contains text from both providers is unaligned: the algorithm
+    refused to pair those readings. A one-sided gap whose words also occur in
+    the other transcription is an ambiguous association; that decision stays
+    with the individual span. A one-sided run whose boundary neighbor already
+    disagrees in its words is unaligned for every remaining member: an
+    interior line is part of the same uncertain gap. Only a one-sided run
+    with neither of those uncertainties is the structurally supported
+    omission case. That case is still not a claim about the physical page.
+    """
+
+    index = alignments.index(alignment)
+    start = index
+    while start > 0 and alignments[start - 1].kind == "missing":
+        start -= 1
+    end = index
+    while end + 1 < len(alignments) and alignments[end + 1].kind == "missing":
+        end += 1
+    run = alignments[start : end + 1]
+    gpt_present = any(item.gpt_text.strip() for item in run)
+    grok_present = any(item.grok_text.strip() for item in run)
+    if gpt_present and grok_present:
+        return DisputeCategory.UNALIGNED_TEXT
+    text = alignment.gpt_text if alignment.gpt_text.strip() else alignment.grok_text
+    other = right if alignment.gpt_text.strip() else left
+    if phrase_occurs(text, other):
+        return DisputeCategory.AMBIGUOUS_ASSOCIATION
+    if _run_boundary_word_difference(alignments, start, end):
+        return DisputeCategory.UNALIGNED_TEXT
+    return DisputeCategory.MISSING_CONTENT
+
+
+def _run_boundary_word_difference(
+    alignments: list[RegionAlignment], start: int, end: int
+) -> bool:
+    """Whether either aligned span touching this unmatched run disagrees."""
+
+    for neighbor_index in (start - 1, end + 1):
+        if neighbor_index < 0 or neighbor_index >= len(alignments):
+            continue
+        neighbor = alignments[neighbor_index]
+        left_words = _words(canonicalize_typography(neighbor.gpt_text))
+        right_words = _words(canonicalize_typography(neighbor.grok_text))
+        if left_words != right_words:
+            return True
+    return False
+
+
+def legacy_dispute_key(
+    *,
+    category: str,
+    page_id: str,
+    region_id: str | None,
+    gpt_text: str,
+    grok_text: str,
+) -> str:
+    """The historical dispute-id material. Unique rows still hash this string."""
+
+    return f"{category}|{page_id}|{region_id or ''}|{gpt_text}|{grok_text}"
+
+
+def _finalize_dispute_ids(disputes: list[Dispute]) -> None:
+    """Keep a unique legacy id, and distinguish only repeated occurrences.
+
+    Historical comparisons stored the legacy hash. Recomputing a comparison
+    whose rows were already unique must keep those ids so existing Challenge
+    decisions still name them. A repeated legacy key cannot keep that hash:
+    every occurrence, including the first, uses the extended material.
+    """
+
+    counts = Counter(
+        legacy_dispute_key(
+            category=item.category.value,
+            page_id=item.page_id,
+            region_id=item.region_id,
+            gpt_text=item.gpt_text,
+            grok_text=item.grok_text,
+        )
+        for item in disputes
+    )
+    seen: dict[str, int] = {}
+    for dispute in disputes:
+        key = legacy_dispute_key(
+            category=dispute.category.value,
+            page_id=dispute.page_id,
+            region_id=dispute.region_id,
+            gpt_text=dispute.gpt_text,
+            grok_text=dispute.grok_text,
+        )
+        occurrence = seen.get(key, 0)
+        seen[key] = occurrence + 1
+        if counts[key] == 1:
+            raw = key
+            stored = 0
+        else:
+            stored = occurrence
+            raw = dispute_identity_text(
+                category=dispute.category.value,
+                page_id=dispute.page_id,
+                region_id=dispute.region_id,
+                alignment_id=dispute.alignment_id,
+                gpt_region_ids=list(dispute.gpt_region_ids),
+                grok_region_ids=list(dispute.grok_region_ids),
+                gpt_text=dispute.gpt_text,
+                grok_text=dispute.grok_text,
+                occurrence=stored,
+            )
+        dispute.occurrence = stored
+        dispute.dispute_id = "dsp_" + sha256_text(raw)[:16]
+
+
 def _dispute(
     category: DisputeCategory,
     page_id: str,
@@ -601,16 +987,24 @@ def _dispute(
     *,
     gpt_region_ids: list[str] | None = None,
     grok_region_ids: list[str] | None = None,
+    alignment_id: str | None = None,
+    binding: _Binding = "unlinked",
 ) -> Dispute:
-    raw = f"{category.value}|{page_id}|{region_id or ''}|{gpt_text}|{grok_text}"
+    gpt_ids = [] if gpt_region_ids is None else list(gpt_region_ids)
+    grok_ids = [] if grok_region_ids is None else list(grok_region_ids)
+    stored_alignment = alignment_id if binding == "linked" else None
+    if binding == "linked" and not stored_alignment:
+        raise RuntimeError("a linked dispute requires the alignment that produced it")
     return Dispute(
-        dispute_id="dsp_" + sha256_text(raw)[:16],
+        dispute_id="dsp_pending",
         category=category,
         page_id=page_id,
         region_id=region_id,
-        gpt_region_ids=[] if gpt_region_ids is None else gpt_region_ids,
-        grok_region_ids=[] if grok_region_ids is None else grok_region_ids,
+        gpt_region_ids=gpt_ids,
+        grok_region_ids=grok_ids,
         gpt_text=gpt_text,
         grok_text=grok_text,
         substantive=category in CHALLENGEABLE_CATEGORIES,
+        alignment_id=stored_alignment,
+        alignment_binding=binding,
     )

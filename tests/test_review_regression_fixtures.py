@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -193,13 +194,26 @@ def test_synthetic_ids_are_stable_for_unchanged_input_and_follow_the_formula() -
     assert semantic_rows(first) == semantic_rows(again)
     assert pair.gpt_bytes == (SYNTHETIC_DIR / "gpt.json").read_bytes()
     assert pair.grok_bytes == (SYNTHETIC_DIR / "grok.json").read_bytes()
+    legacy_counts = Counter(
+        f"{item.category.value}|{item.page_id}|{item.region_id or ''}|{item.gpt_text}|{item.grok_text}"
+        for item in first.disputes
+    )
     for item in first.disputes:
+        legacy = (
+            f"{item.category.value}|{item.page_id}|{item.region_id or ''}|"
+            f"{item.gpt_text}|{item.grok_text}"
+        )
         assert item.dispute_id == expected_dispute_id(
             item.category.value,
             item.page_id,
             item.region_id,
             item.gpt_text,
             item.grok_text,
+            alignment_id=item.alignment_id,
+            gpt_region_ids=list(item.gpt_region_ids),
+            grok_region_ids=list(item.grok_region_ids),
+            occurrence=item.occurrence,
+            repeated=legacy_counts[legacy] > 1,
         )
     assert len({item.dispute_id for item in first.disputes}) == len(first.disputes)
 

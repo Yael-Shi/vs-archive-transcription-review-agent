@@ -9,12 +9,20 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import threading
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Final, Literal, Sequence, Union
 
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    TypeAdapter,
+    field_validator,
+    model_serializer,
+)
 
 from transcription_review_agent.bundling.layout import assert_safe_relative_path
 from transcription_review_agent.constants import BATCH_ID_PATTERN, SHA256_PATTERN
@@ -42,7 +50,21 @@ Sha256 = Annotated[str, Field(pattern=SHA256_PATTERN)]
 BatchId = Annotated[str, Field(pattern=BATCH_ID_PATTERN)]
 ProviderName = Literal["gpt", "grok"]
 StageName = Literal["first_pass", "challenge", "research"]
-ChallengeContract = Literal["EVIDENCE_BOUND_V1"]
+ChallengeContract = Literal["EVIDENCE_BOUND_V1", "EVIDENCE_BOUND_V2"]
+# Rounds opened by this code. EVIDENCE_BOUND_V1 remains readable and is the
+# contract of rounds published before tentative visual support existed.
+CURRENT_CHALLENGE_CONTRACT: ChallengeContract = "EVIDENCE_BOUND_V2"
+
+
+def is_evidence_bound_contract(contract: str | None) -> bool:
+    """True for either evidence-bound challenge contract.
+
+    ``None`` is a legacy round from before evidence binding. It is not bound.
+    """
+
+    return contract in {"EVIDENCE_BOUND_V1", "EVIDENCE_BOUND_V2"}
+
+
 # One new attempt after INVALID_OUTPUT, per provider, per challenge round.
 # The rejected attempt stays terminal. A second rejection is not recovered.
 MAX_INVALID_OUTPUT_RECOVERIES: Final = 1
@@ -115,7 +137,8 @@ class ChallengeRoundState(BaseModel):
     selected_dispute_ids: list[str] | None = None
     selection_comparison_sha256: Sha256 | None = None
     # Absent means a historical round published before the evidence-bound
-    # contract existed. New rounds always persist EVIDENCE_BOUND_V1.
+    # contract existed. A round keeps the contract it was published with.
+    # New rounds persist EVIDENCE_BOUND_V2. EVIDENCE_BOUND_V1 is not rewritten.
     challenge_contract: ChallengeContract | None = None
 
 
@@ -269,12 +292,34 @@ class ResultRejectedEntry(ReviewLedgerBase):
     preserve_success: bool = False
 
 
+# Observed provider signals. A timeout is not one of them.
+CONFIRMED_PROVIDER_REJECTION_REASONS: Final = frozenset(
+    {"generation_blocked", "generation_failed"}
+)
+
+
 class ProviderFailureEntry(ReviewLedgerBase):
     event_type: Literal["provider_failure"] = "provider_failure"
     provider: ProviderName
     stage: StageName
     round_index: int = Field(default=0, ge=0)
-    kind: Literal["transient", "quota"]
+    kind: Literal[
+        "transient",
+        "quota",
+        "provider_rejected",
+        "operator_terminated",
+    ]
+    # Empty for transient and quota events, so those ledger lines keep their
+    # historical fields. A confirmed rejection stores the observed signal.
+    # An operator termination stores the operator's reason.
+    detail: str = ""
+
+    @model_serializer(mode="wrap")
+    def _omit_empty_detail(self, handler):  # type: ignore[no-untyped-def]
+        data = handler(self)
+        if not self.detail:
+            data.pop("detail", None)
+        return data
 
 
 class ComparisonRecordedEntry(ReviewLedgerBase):
@@ -870,8 +915,27 @@ def dump_review_entry(entry: ReviewLedgerEntry) -> dict[str, object]:
     raise TypeError("review ledger entry must be a pydantic model")
 
 
+# Per-thread reentry for one ledger file. flock is not recursive: a second
+# descriptor in the same thread would deadlock. The count never replaces the
+# kernel lock and is not shared with other threads or processes.
+_LEDGER_DEPTH = threading.local()
+
+
 class ReviewStore:
-    """Filesystem checkpoint plus JSONL ledger for one review batch."""
+    """Filesystem checkpoint plus JSONL ledger for one review batch.
+
+    ``exclusive_ledger`` is the shared boundary for human submission and for
+    lifecycle transitions that consume or invalidate that evidence (comparison,
+    reconciliation, challenge publication, closure, and finalization).
+
+    Lock identity is ``ledger.jsonl.lock`` beside the ledger. The ledger file
+    itself is not created just to take the lock, so a checkpoint-only review
+    does not gain an empty ledger. Acquisition order is this lock, then the
+    human-journal flock. Never acquire this lock while holding the human
+    journal. Same-thread reentry is allowed only for this same lock file.
+    The lock is released on every exit, including exceptions. It is not held
+    across a provider turn, a network call, or a human wait.
+    """
 
     def __init__(self, reviews_dir: Path, batch_id: str) -> None:
         self.reviews_dir = reviews_dir
@@ -908,17 +972,33 @@ class ReviewStore:
 
     @contextmanager
     def exclusive_ledger(self):
-        """Hold the ledger lock across a budget check and its commit.
+        """Hold the batch lifecycle lock across a check and its commit.
 
-        The lock is per open file description, so two preparations in this
-        process or another cannot reserve the same batch slots.
+        The kernel lock is per open file description. Two threads or processes
+        cannot pass this boundary together. A nested call on this thread, for
+        this same ledger, reenters without taking flock a second time.
         """
 
+        lock_path = self.ledger_path.with_name(self.ledger_path.name + ".lock")
+        key = str(lock_path)
+        depth: dict[str, int] = getattr(_LEDGER_DEPTH, "depth", {})
+        if depth.get(key, 0) > 0:
+            depth[key] += 1
+            try:
+                yield
+            finally:
+                depth[key] -= 1
+            return
         self.ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        descriptor = os.open(self.ledger_path, os.O_CREAT | os.O_RDWR, 0o644)
+        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_CLOEXEC, 0o644)
         try:
             fcntl.flock(descriptor, fcntl.LOCK_EX)
-            yield
+            depth[key] = 1
+            _LEDGER_DEPTH.depth = depth
+            try:
+                yield
+            finally:
+                depth[key] = 0
         finally:
             fcntl.flock(descriptor, fcntl.LOCK_UN)
             os.close(descriptor)
@@ -1172,7 +1252,7 @@ def _apply_accepted(
                 raise ReviewIntegrityError(
                     "accepted challenge decisions must match the selected disputes exactly"
                 )
-        if challenge.challenge_contract == "EVIDENCE_BOUND_V1" and any(
+        if is_evidence_bound_contract(challenge.challenge_contract) and any(
             item.evidence_ref is None or item.evidence_assessment is None
             for item in entry.decisions
         ):
@@ -1241,6 +1321,10 @@ def _apply_failure(
     )
     if entry.kind == "quota":
         updated = runtime.model_copy(update={"status": ProviderStatus.QUOTA_BLOCKED})
+    elif entry.kind in {"provider_rejected", "operator_terminated"}:
+        # The current attempt ends. This does not spend a transient retry
+        # and does not open another attempt.
+        updated = runtime.model_copy(update={"status": ProviderStatus.FAILED})
     elif runtime.transient_failures >= 1:
         updated = runtime.model_copy(
             update={
@@ -1288,7 +1372,7 @@ def _apply_reconciled(
     if any(item.status is not ProviderStatus.SUCCEEDED for item in challenge.providers):
         raise ReviewIntegrityError("reconciliation requires both challenge results")
     decisions = list(entry.decisions)
-    if challenge.challenge_contract == "EVIDENCE_BOUND_V1" and any(
+    if is_evidence_bound_contract(challenge.challenge_contract) and any(
         item.result_class is None for item in decisions
     ):
         raise ReviewIntegrityError(

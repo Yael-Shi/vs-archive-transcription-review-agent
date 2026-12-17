@@ -5,6 +5,7 @@ Provider files are data. Nothing in these models is executed.
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Annotated, Final, Literal
 
@@ -24,7 +25,10 @@ BatchId = Annotated[str, Field(pattern=BATCH_ID_PATTERN)]
 
 PROVIDER_OUTPUT_SCHEMA_VERSION: Final = "review-provider-output-v1"
 WORK_REQUEST_SCHEMA_VERSION: Final = "review-work-request-v1"
-COMPARISON_SCHEMA_VERSION: Final = "review-comparison-v1"
+COMPARISON_SCHEMA_V1: Final = "review-comparison-v1"
+COMPARISON_SCHEMA_V2: Final = "review-comparison-v2"
+# New comparisons use v2. v1 remains readable and is not rewritten.
+COMPARISON_SCHEMA_VERSION: Final = COMPARISON_SCHEMA_V2
 REVIEW_WORKFLOW_VERSION: Final = "review-next-v1"
 
 ProviderName = Literal["gpt", "grok"]
@@ -72,6 +76,12 @@ class QualityLabel(str, Enum):
 
 class DisputeCategory(str, Enum):
     MISSING_CONTENT = "MISSING_CONTENT"
+    # Both providers supplied text in one gap and no reliable pair was found.
+    # This is not evidence that either provider omitted the physical line.
+    UNALIGNED_TEXT = "UNALIGNED_TEXT"
+    # One provider's unmatched text also occurs in the other transcription,
+    # but no alignment owns that occurrence. The association stays uncertain.
+    AMBIGUOUS_ASSOCIATION = "AMBIGUOUS_ASSOCIATION"
     READING_ORDER = "READING_ORDER"
     NAME_OR_ENTITY = "NAME_OR_ENTITY"
     DATE_OR_NUMBER = "DATE_OR_NUMBER"
@@ -84,6 +94,8 @@ class DisputeCategory(str, Enum):
 CHALLENGEABLE_CATEGORIES: frozenset[DisputeCategory] = frozenset(
     {
         DisputeCategory.MISSING_CONTENT,
+        DisputeCategory.UNALIGNED_TEXT,
+        DisputeCategory.AMBIGUOUS_ASSOCIATION,
         DisputeCategory.READING_ORDER,
         DisputeCategory.NAME_OR_ENTITY,
         DisputeCategory.DATE_OR_NUMBER,
@@ -94,13 +106,15 @@ CHALLENGEABLE_CATEGORIES: frozenset[DisputeCategory] = frozenset(
 
 DISPUTE_PRIORITY: dict[DisputeCategory, int] = {
     DisputeCategory.MISSING_CONTENT: 0,
-    DisputeCategory.READING_ORDER: 1,
-    DisputeCategory.NAME_OR_ENTITY: 2,
-    DisputeCategory.DATE_OR_NUMBER: 3,
-    DisputeCategory.WORDING: 4,
-    DisputeCategory.CANCELLATION_OR_INSERTION: 5,
-    DisputeCategory.COVERAGE_UNCERTAINTY: 6,
-    DisputeCategory.PUNCTUATION: 7,
+    DisputeCategory.UNALIGNED_TEXT: 1,
+    DisputeCategory.AMBIGUOUS_ASSOCIATION: 2,
+    DisputeCategory.READING_ORDER: 3,
+    DisputeCategory.NAME_OR_ENTITY: 4,
+    DisputeCategory.DATE_OR_NUMBER: 5,
+    DisputeCategory.WORDING: 6,
+    DisputeCategory.CANCELLATION_OR_INSERTION: 7,
+    DisputeCategory.COVERAGE_UNCERTAINTY: 8,
+    DisputeCategory.PUNCTUATION: 9,
 }
 
 NEW_EVIDENCE_KINDS: frozenset[str] = frozenset(
@@ -266,7 +280,12 @@ FallbackReason = Literal[
     "AMBIGUOUS_COORDINATES",
     "RECORDED_BOX_IS_FULL_PAGE",
 ]
-EvidenceAssessment = Literal["SUPPORTS_DECISION", "INSUFFICIENT", "UNREADABLE"]
+EvidenceAssessment = Literal[
+    "SUPPORTS_DECISION",
+    "TENTATIVE_SUPPORT",
+    "INSUFFICIENT",
+    "UNREADABLE",
+]
 ReconciliationClass = Literal["AUTOMATICALLY_SUPPORTED", "UNRESOLVED"]
 ReconciliationBasis = Literal[
     "DUAL_MODEL_VISUAL_SUPPORT",
@@ -275,6 +294,9 @@ ReconciliationBasis = Literal[
     "PROVIDER_UNRESOLVED",
     "UNREADABLE_EVIDENCE",
     "INSUFFICIENT_EVIDENCE",
+    # Both labels may match, but at least one provider reported only a
+    # tentative preference. That preference is not automatic support.
+    "TENTATIVE_SUPPORT",
     # A4: a later round contradicted an earlier resolved decision.
     "CONTRADICTORY_ROUND_EVIDENCE",
 ]
@@ -498,6 +520,13 @@ class ChallengeDecision(BaseModel):
             raise ValueError(
                 "evidence_ref and evidence_assessment must be given together"
             )
+        if (
+            self.evidence_assessment == "TENTATIVE_SUPPORT"
+            and self.decision == "UNRESOLVED"
+        ):
+            raise ValueError(
+                "TENTATIVE_SUPPORT requires a preferred candidate or third reading"
+            )
         return self
 
 
@@ -559,7 +588,7 @@ class WorkRequest(BaseModel):
     job_id: str
     batch_id: BatchId
     document_id: int = Field(ge=1)
-    stage: Literal["first_pass", "challenge", "research"]
+    stage: Literal["first_pass", "challenge", "research", "localization"]
     round_index: int = Field(default=0, ge=0)
     attempt: int = Field(ge=1)
     source_bundle_sha256: Sha256
@@ -604,6 +633,20 @@ class PageOriginals(BaseModel):
 
 
 class Dispute(BaseModel):
+    """One serialized comparison dispute.
+
+    ``review-comparison-v1`` records omit ``alignment_binding``. Those
+    disputes are linked by the legacy region-and-text rule. A v2 dispute
+    stores the association that comparison already knew: ``linked`` names
+    one alignment, and ``unlinked`` stays unlinked. Nothing here invents a
+    link for a v1 record or for an unlinked v2 record.
+
+    ``occurrence`` distinguishes repeated text inside one comparison. It is
+    assigned when the dispute is built. A row whose legacy key is unique keeps
+    the historical dispute id. Loading a record does not recalculate
+    ``dispute_id``.
+    """
+
     model_config = ConfigDict(extra="forbid")
 
     dispute_id: str
@@ -615,6 +658,19 @@ class Dispute(BaseModel):
     gpt_text: str
     grok_text: str
     substantive: bool
+    alignment_id: str | None = None
+    alignment_binding: Literal["linked", "unlinked"] | None = None
+    occurrence: int = Field(default=0, ge=0)
+
+    @model_validator(mode="after")
+    def _alignment_binding_contract(self) -> Dispute:
+        if self.alignment_binding == "linked" and not self.alignment_id:
+            raise ValueError("a linked dispute requires alignment_id")
+        if self.alignment_binding == "unlinked" and self.alignment_id is not None:
+            raise ValueError("an unlinked dispute cannot name an alignment")
+        if self.alignment_binding is None and self.alignment_id is not None:
+            raise ValueError("alignment_id requires alignment_binding")
+        return self
 
 
 class RegionAlignment(BaseModel):
@@ -622,7 +678,14 @@ class RegionAlignment(BaseModel):
 
     Region ids name the regions that supplied those lines. A region that
     holds several lines can appear in more than one span. Each line is in
-    one span.
+    one span. GPT region ids and Grok region ids are separate labels. The
+    same string in both lists is not a shared coordinate.
+
+    On a v2 comparison, ``sequence`` is the alignment algorithm's emission
+    order within the page, starting at 0. It is not a provider line index.
+    ``gpt_line_indexes`` and ``grok_line_indexes`` keep those provider
+    positions. A v1 record may still store the historical provider index in
+    ``sequence``; reading it does not renumber the record.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -635,14 +698,28 @@ class RegionAlignment(BaseModel):
     gpt_text: str
     grok_text: str
     sequence: int = Field(ge=0)
+    gpt_line_ids: list[str] = Field(default_factory=list)
+    grok_line_ids: list[str] = Field(default_factory=list)
+    gpt_line_indexes: list[int] = Field(default_factory=list)
+    grok_line_indexes: list[int] = Field(default_factory=list)
 
 
 class ComparisonFile(BaseModel):
-    """Deterministic comparison. Confidence is not a selector."""
+    """Deterministic comparison. Confidence is not a selector.
+
+    ``review-comparison-v1`` is the historical contract: stored ids and
+    ``sequence`` values are kept as written. ``review-comparison-v2`` is
+    written by current comparison. v2 sequence is monotonic per page, v2
+    alignment ids include the provider line occurrence, and v2 disputes
+    record an explicit alignment binding. Readers do not recompute v1 ids
+    or reorder a v1 record by regenerating its sequence.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
-    schema_version: Literal["review-comparison-v1"] = COMPARISON_SCHEMA_VERSION
+    schema_version: Literal["review-comparison-v1", "review-comparison-v2"] = (
+        COMPARISON_SCHEMA_VERSION
+    )
     batch_id: BatchId
     document_id: int = Field(ge=1)
     source_bundle_sha256: Sha256
@@ -655,6 +732,91 @@ class ComparisonFile(BaseModel):
     selected_by_confidence: Literal[False] = False
     gpt_provider_interface: Literal["GPT_WORK"] = "GPT_WORK"
     grok_provider_interface: Literal["GROK"] = "GROK"
+
+    @model_validator(mode="after")
+    def _v2_contract(self) -> ComparisonFile:
+        if self.schema_version != COMPARISON_SCHEMA_V2:
+            return self
+        _require_v2_comparison(self)
+        return self
+
+
+def _require_v2_comparison(comparison: ComparisonFile) -> None:
+    """Reject a v2 record that cannot support explicit occurrence links.
+
+    The record is not repaired. A v1 record never reaches this function.
+    """
+
+    alignment_ids = [item.alignment_id for item in comparison.alignments]
+    if len(alignment_ids) != len(set(alignment_ids)):
+        raise ValueError("v2 comparison contains a duplicate alignment_id")
+    dispute_ids = [item.dispute_id for item in comparison.disputes]
+    if len(dispute_ids) != len(set(dispute_ids)):
+        raise ValueError("v2 comparison contains a duplicate dispute_id")
+    by_alignment = {item.alignment_id: item for item in comparison.alignments}
+    for dispute in comparison.disputes:
+        if dispute.alignment_binding is None:
+            raise ValueError("a v2 dispute requires alignment_binding")
+        if dispute.alignment_binding != "linked":
+            continue
+        alignment = by_alignment.get(dispute.alignment_id or "")
+        if alignment is None:
+            raise ValueError("a linked v2 dispute names an unknown alignment")
+        if alignment.page_id != dispute.page_id:
+            raise ValueError("a linked v2 dispute names an alignment on another page")
+    sequences: dict[str, list[int]] = {}
+    seen_ids: dict[tuple[str, str], list[str]] = {}
+    seen_indexes: dict[tuple[str, str], list[int]] = {}
+    for alignment in comparison.alignments:
+        sequences.setdefault(alignment.page_id, []).append(alignment.sequence)
+        _record_v2_occurrence(
+            alignment.page_id,
+            alignment.gpt_text,
+            alignment.gpt_line_ids,
+            alignment.gpt_line_indexes,
+            seen_ids,
+            seen_indexes,
+            "gpt",
+        )
+        _record_v2_occurrence(
+            alignment.page_id,
+            alignment.grok_text,
+            alignment.grok_line_ids,
+            alignment.grok_line_indexes,
+            seen_ids,
+            seen_indexes,
+            "grok",
+        )
+    for page_id, values in sequences.items():
+        if values != list(range(len(values))):
+            raise ValueError(f"v2 alignment sequence for {page_id} is not monotonic")
+
+
+def _record_v2_occurrence(
+    page_id: str,
+    text: str,
+    line_ids: list[str],
+    indexes: list[int],
+    seen_ids: dict[tuple[str, str], list[str]],
+    seen_indexes: dict[tuple[str, str], list[int]],
+    side: str,
+) -> None:
+    if len(line_ids) != len(indexes):
+        raise ValueError(f"v2 {side} line ids and indexes differ on {page_id}")
+    if text != "" and not line_ids:
+        raise ValueError(f"v2 {side} text on {page_id} has no line occurrence")
+    if any(not line_id for line_id in line_ids) or any(index < 0 for index in indexes):
+        raise ValueError(f"v2 {side} line occurrence on {page_id} is invalid")
+    stored_ids = seen_ids.setdefault((page_id, side), [])
+    stored_indexes = seen_indexes.setdefault((page_id, side), [])
+    for line_id in line_ids:
+        if line_id in stored_ids:
+            raise ValueError(f"v2 {side} line_id {line_id} is repeated on {page_id}")
+        stored_ids.append(line_id)
+    for index in indexes:
+        if index in stored_indexes:
+            raise ValueError(f"v2 {side} line index {index} is repeated on {page_id}")
+        stored_indexes.append(index)
 
 
 class MemberFallback(BaseModel):
@@ -821,11 +983,83 @@ class UnresolvedDispute(BaseModel):
     basis: ReconciliationBasis | None = None
 
 
+class HumanIntegrationSeal(BaseModel):
+    """Binding from an explicit closure to the human decisions it consumed.
+
+    Absent on closures made before human integration. A later decision or a
+    changed evidence hash makes the seal stale. The seal does not itself
+    decide a reading.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["human-integration-seal-v1"] = "human-integration-seal-v1"
+    comparison_sha256: Annotated[str, Field(pattern=SHA256_PATTERN)]
+    source_bundle_sha256: Annotated[str, Field(pattern=SHA256_PATTERN)]
+    recovery_evidence_sha256: str = ""
+    effective_state_sha256: Annotated[str, Field(pattern=SHA256_PATTERN)]
+    journal_last_sequence: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _recovery_digest(self) -> HumanIntegrationSeal:
+        if (
+            self.recovery_evidence_sha256
+            and re.fullmatch(SHA256_PATTERN, self.recovery_evidence_sha256) is None
+        ):
+            raise ValueError("recovery evidence hash is not a SHA-256 digest")
+        return self
+
+
+class IntegratedFragmentRecord(BaseModel):
+    """One subject in an integrated review. This is provenance, not a new dispute."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    subject_id: str = Field(min_length=1)
+    page_id: str = ""
+    role: str = Field(min_length=1)
+    action: str = ""
+    source: str = Field(min_length=1)
+    placement: str = Field(min_length=1)
+    alignment_id: str | None = None
+    reading: str | None = None
+    empty_reading: bool = False
+    sequence: int | None = Field(default=None, ge=1)
+    blocks_closure: bool = False
+    blocks_model_fallback: bool = False
+    content_resolved: bool = False
+    # Empty on records written before application outcomes were stored.
+    # ``applied`` is the only value that means the reading entered the
+    # diplomatic transcription. ``unplaced``, ``conflicting``, ``preserved``,
+    # and ``abstained`` keep the decision visible without claiming that.
+    application: str = ""
+    provenance: str = Field(min_length=1)
+
+
+class HumanIntegrationSummary(BaseModel):
+    """Effective human and recovery layer copied into a finalized report.
+
+    Historical reconciliation stays in ``decisions``. This summary says which
+    layer supplied each material reading. It does not approve publication.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    schema_version: Literal["human-integration-report-v1"] = (
+        "human-integration-report-v1"
+    )
+    seal: HumanIntegrationSeal
+    fragments: list[IntegratedFragmentRecord]
+
+
 class ChallengeClosureRecord(BaseModel):
     """An explicit operator closure of the challenge stage (A4).
 
     Closure is workflow closure, not certainty: unresolved disputes stay
     listed and keep their alternatives. It is never inferred from inactivity.
+
+    ``human_integration`` is present only when the operator closed through the
+    human-decision path. Older records omit it and stay readable.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -838,12 +1072,20 @@ class ChallengeClosureRecord(BaseModel):
     failed_round_indexes: list[int] = Field(default_factory=list)
     max_challenge_rounds: int | None = Field(default=None, ge=1)
     unresolved: list[UnresolvedDispute] = Field(default_factory=list)
+    human_integration: HumanIntegrationSeal | None = None
 
     @model_validator(mode="after")
     def _explicit_reason(self) -> ChallengeClosureRecord:
         if not self.reason.strip():
             raise ValueError("a challenge closure needs an explicit reason")
         return self
+
+    @model_serializer(mode="wrap")
+    def _omit_absent_integration(self, handler):  # type: ignore[no-untyped-def]
+        data = handler(self)
+        if self.human_integration is None:
+            data.pop("human_integration", None)
+        return data
 
 
 class ReviewReport(BaseModel):
@@ -877,6 +1119,8 @@ class ReviewReport(BaseModel):
     # A5. First-pass alternative readings, copied and not chosen among.
     # ``None`` is omitted so a report with no alternatives keeps its bytes.
     alternative_readings: list[RecordedAlternativeReading] | None = None
+    # Phase 5. Present only when finalization consumed a human-integration seal.
+    human_integration: HumanIntegrationSummary | None = None
 
     @model_serializer(mode="wrap")
     def _omit_absent_selections(self, handler):  # type: ignore[no-untyped-def]
@@ -887,6 +1131,8 @@ class ReviewReport(BaseModel):
             data.pop("challenge_closure", None)
         if not self.alternative_readings:
             data.pop("alternative_readings", None)
+        if self.human_integration is None:
+            data.pop("human_integration", None)
         return data
 
 

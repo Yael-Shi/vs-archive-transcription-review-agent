@@ -6,6 +6,10 @@ import os
 import re
 from pathlib import Path
 
+from transcription_review_agent.windows_powershell import (
+    powershell_file_path as powershell_file_path,
+)
+
 ISOLATED_MARKER = "grok-bot-isolated-pilot"
 _PERMISSION = re.compile(r'"localToolPermission"\s*:\s*"(always|ask|never)"')
 
@@ -46,7 +50,7 @@ def assert_isolated_profile(
 def local_read_path(path: Path) -> Path:
     """Map a Windows path so a WSL caller can read the same profile files.
 
-    The PowerShell host still receives the original Windows path.
+    ``windows_host_path`` is the opposite direction and is what the host receives.
     """
 
     raw = str(path)
@@ -61,3 +65,62 @@ def local_read_path(path: Path) -> Path:
 
 def load_profile_text(path: Path) -> str:
     return local_read_path(path).read_text(encoding="utf-8")
+
+
+_DRIVE = re.compile(r"^[A-Za-z]:[\\/]")
+_MNT = re.compile(r"/mnt/([A-Za-z])(?:/(.*))?\Z")
+_FORBIDDEN = re.compile(r'[<>:"|?*]')
+
+
+def windows_host_path(path: Path) -> str:
+    """Return a path Windows PowerShell can open.
+
+    ``/mnt/<drive>/...`` becomes ``<drive>:\\...``. Drive paths and UNC paths
+    stay on their Windows form, with slashes normalized. A Linux path, a
+    relative path, or a path that climbs with ``..`` is refused. This does
+    not call ``wslpath``; the script file uses ``powershell_file_path``.
+    """
+
+    raw = str(path)
+    if raw == "" or any(mark in raw for mark in "\x00\n\r"):
+        raise OSError(f"unusable Windows path for {path.name or 'host path'}")
+    try:
+        mounted = _MNT.fullmatch(raw)
+        if mounted:
+            return _join_drive(
+                mounted.group(1).upper(), (mounted.group(2) or "").split("/")
+            )
+        if raw.startswith("\\\\") or raw.startswith("//"):
+            return _unc_path(raw)
+        if _DRIVE.match(raw):
+            return _join_drive(raw[0], raw[2:].replace("/", "\\").split("\\"))
+    except OSError as exc:
+        raise OSError(f"unusable Windows path for {path.name or 'host path'}") from exc
+    raise OSError(f"unusable Windows path for {path.name or 'host path'}")
+
+
+def _join_drive(letter: str, parts: list[str]) -> str:
+    while parts and parts[0] == "":
+        parts = parts[1:]
+    _check_parts(parts)
+    tail = "\\".join(part for part in parts if part)
+    if not tail:
+        return f"{letter}:\\"
+    return f"{letter}:\\{tail}"
+
+
+def _unc_path(raw: str) -> str:
+    text = raw.replace("/", "\\")
+    parts = text[2:].split("\\")
+    if len(parts) < 2 or not parts[0] or not parts[1]:
+        raise OSError("unusable Windows path")
+    _check_parts(parts)
+    return "\\\\" + "\\".join(part for part in parts if part)
+
+
+def _check_parts(parts: list[str]) -> None:
+    body = parts[:-1] if parts and parts[-1] == "" else parts
+    if any(part in {"", ".", ".."} for part in body):
+        raise OSError("unusable Windows path")
+    if any(_FORBIDDEN.search(part) for part in body):
+        raise OSError("unusable Windows path")

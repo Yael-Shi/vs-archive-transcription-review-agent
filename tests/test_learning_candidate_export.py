@@ -191,6 +191,7 @@ def _write_review(
     gpt_sha = sha256_bytes(gpt_path.read_bytes())
     grok_sha = sha256_bytes(grok_path.read_bytes())
     comparison = ComparisonFile(
+        schema_version="review-comparison-v1",
         batch_id=BATCH,
         document_id=DOCUMENT,
         source_bundle_sha256=bundle,

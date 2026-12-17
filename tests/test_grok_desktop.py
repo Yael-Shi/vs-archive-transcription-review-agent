@@ -32,7 +32,9 @@ from transcription_review_agent.grok_desktop.profile import (
     ProfileError,
     assert_isolated_profile,
     local_read_path,
+    powershell_file_path,
     read_permission,
+    windows_host_path,
 )
 from transcription_review_agent.grok_desktop.registry import (
     DuplicateResourceError,
@@ -850,6 +852,127 @@ def test_host_reuses_pipe_harness_without_a_tcp_port() -> None:
     assert command[0] == "powershell.exe"
     assert "-ConfirmLaunch" in command
     assert "remote-debugging-port" not in " ".join(command)
+    assert command[command.index("-File") + 1] == powershell_file_path(
+        ASSETS / "pipe-host.ps1"
+    )
+
+
+def test_host_script_path_is_converted_only_for_wsl(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    script = ASSETS / "pipe-host.ps1"
+    calls: list[list[str]] = []
+
+    def fake_wslpath(
+        argv: list[str], **_kwargs: object
+    ) -> subprocess.CompletedProcess[str]:
+        calls.append(argv)
+        return subprocess.CompletedProcess(
+            argv, 0, stdout=r"\\wsl.localhost\Ubuntu\pipe-host.ps1" + "\n", stderr=""
+        )
+
+    monkeypatch.setattr("transcription_review_agent.grok_desktop.profile.os.name", "nt")
+    native = host_command(
+        profile_dir=Path(r"C:\pilot"),
+        exe_path=Path(r"C:\Grok Bot.exe"),
+        live_settings=Path(r"C:\Users\User\.grokbot\settings.json"),
+        log_path=Path(r"C:\Temp\host.log"),
+        evidence_id="0123456789abcdef",
+    )
+    assert native[native.index("-File") + 1] == str(script)
+    assert calls == []
+    assert r"C:\pilot" in native
+    assert r"C:\Temp\host.log" in native
+
+    monkeypatch.setattr(
+        "transcription_review_agent.grok_desktop.profile.os.name", "posix"
+    )
+    monkeypatch.setattr(
+        "transcription_review_agent.windows_powershell.subprocess.run", fake_wslpath
+    )
+    converted = host_command(
+        profile_dir=Path(r"C:\pilot"),
+        exe_path=Path(r"C:\Grok Bot.exe"),
+        live_settings=Path(r"C:\Users\User\.grokbot\settings.json"),
+        log_path=Path(r"C:\Temp\host.log"),
+        evidence_id="0123456789abcdef",
+    )
+    assert calls == [["wslpath", "-w", str(script)]]
+    assert converted[converted.index("-File") + 1] == (
+        r"\\wsl.localhost\Ubuntu\pipe-host.ps1"
+    )
+    assert r"C:\pilot" in converted
+    assert r"C:\Temp\host.log" in converted
+
+    monkeypatch.setattr(
+        "transcription_review_agent.windows_powershell.subprocess.run",
+        lambda *_args, **_kwargs: subprocess.CompletedProcess(
+            [], 1, stdout="", stderr="wslpath failed"
+        ),
+    )
+    with pytest.raises(OSError, match="pipe-host.ps1"):
+        host_command(
+            profile_dir=Path(r"C:\pilot"),
+            exe_path=Path(r"C:\Grok Bot.exe"),
+            live_settings=Path(r"C:\Users\User\.grokbot\settings.json"),
+            log_path=Path(r"C:\Temp\host.log"),
+            evidence_id="0123456789abcdef",
+        )
+
+
+def test_host_command_converts_mnt_paths_and_keeps_windows_paths() -> None:
+    log = windows_host_path(
+        Path("/mnt/c/Users/User/desktop_pilot/doc482_e2e_01/control/grok-host.log")
+    )
+    assert log == (r"C:\Users\User\desktop_pilot\doc482_e2e_01\control\grok-host.log")
+    drive = Path(r"C:\Users\User\AppData\Local\Temp\grok-desktop-host.log")
+    assert windows_host_path(drive) == str(drive)
+    unc = Path(r"\\wsl.localhost\Ubuntu\home\yshif\pipe-host.ps1")
+    assert windows_host_path(unc) == str(unc)
+    assert windows_host_path(Path("//server/share/settings.json")) == (
+        r"\\server\share\settings.json"
+    )
+    assert windows_host_path(Path("C:/Users/User/file.log")) == (
+        r"C:\Users\User\file.log"
+    )
+    for raw in (
+        "/tmp/grok-host.log",
+        "/home/yshif/grok-host.log",
+        "grok-host.log",
+        "/mnt/c/../Windows/notepad.exe",
+        r"C:relative\log",
+        r"\\server",
+    ):
+        with pytest.raises(OSError, match="unusable Windows path"):
+            windows_host_path(Path(raw))
+
+    command = host_command(
+        profile_dir=Path("/mnt/c/Users/User/AppData/Local/Grok Bot Isolated Pilot"),
+        exe_path=Path(r"C:\Users\User\AppData\Local\Programs\Grok Bot\Grok Bot.exe"),
+        live_settings=Path("//server/share/settings.json"),
+        log_path=Path(
+            "/mnt/c/Users/User/desktop_pilot/doc482_e2e_01/control/grok-host.log"
+        ),
+        evidence_id="0123456789abcdef",
+    )
+    assert command[command.index("-ProfileDir") + 1] == (
+        r"C:\Users\User\AppData\Local\Grok Bot Isolated Pilot"
+    )
+    assert command[command.index("-ExePath") + 1] == (
+        r"C:\Users\User\AppData\Local\Programs\Grok Bot\Grok Bot.exe"
+    )
+    assert command[command.index("-LiveSettings") + 1] == (
+        r"\\server\share\settings.json"
+    )
+    assert command[command.index("-LogPath") + 1] == log
+    with pytest.raises(OSError, match="unusable Windows path for log"):
+        host_command(
+            profile_dir=Path(r"C:\pilot"),
+            exe_path=Path(r"C:\Grok Bot.exe"),
+            live_settings=Path(r"C:\settings.json"),
+            log_path=Path("/tmp/grok-host.log"),
+            evidence_id="0123456789abcdef",
+        )
 
 
 def test_protocol_round_trips_unicode_code_points() -> None:
@@ -873,7 +996,7 @@ def test_protocol_round_trips_unicode_code_points() -> None:
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            str(ASSETS / "pipe-host.ps1"),
+            powershell_file_path(ASSETS / "pipe-host.ps1"),
             "-ProtocolSelfTest",
         ],
         input=raw.decode("utf-8") + "\n",
@@ -1389,6 +1512,8 @@ function matches(el, selector) {
   if (selector === ".sand-message[data-role]") {
     return el.classList.contains("sand-message") && el.hasAttribute("data-role");
   }
+  if (selector === ".sand-message") return el.classList.contains("sand-message");
+  if (selector === "[data-row-key]") return el.hasAttribute("data-row-key");
   if (selector === "button[data-agent-id][data-active=\"true\"]") {
     return el.tagName === "BUTTON" && el.hasAttribute("data-agent-id")
       && el.getAttribute("data-active") === "true";
@@ -1495,8 +1620,10 @@ def test_virtual_transcript_inset_bounds_only_a_trailing_rendered_list() -> None
     assert trailing["states"] == []
     duplicated = results["duplicated_assistants"]
     assert duplicated["attribution"] == "turn"
-    assert duplicated["replyStructure"] == "inconclusive"
+    assert duplicated["replyStructure"] == "messages"
+    assert duplicated["replies"] == [REQUEST_ID, REQUEST_ID]
     assert duplicated["reply"] == ""
+    assert duplicated["streaming"] is False
     assert results["unknown_sibling"]["attribution"] == "ambiguous"
     assert results["unknown_sibling"]["reply"] == ""
     assert results["inset_between_rows"]["attribution"] == "ambiguous"
@@ -1629,6 +1756,118 @@ def test_same_request_id_with_different_work_is_rejected(tmp_path: Path) -> None
     assert replay.replayed is True
     assert replay.status is ExchangeStatus.SUCCESS
     assert replay.reply == REQUEST_ID
+
+
+def test_unsent_prior_user_turn_moves_once_to_a_fresh_bot(tmp_path: Path) -> None:
+    path = tmp_path / "registry.json"
+    registry = ResourceRegistry(path)
+    occupied = request()
+    assert registry.begin_attempt(occupied) is None
+    registry.finish_attempt(
+        ExchangeResult(
+            status=ExchangeStatus.ERROR,
+            sent=False,
+            request_id=REQUEST_ID,
+            agent_id=AGENT,
+            reason="prior_user_turns",
+            cleanup="closed",
+            baseline="intact",
+        )
+    )
+    fresh = request(agent_id=OTHER, bot_name="VS Archive batch-000001 doc 415 a02")
+    refused = registry.begin_attempt(fresh)
+    assert refused is not None
+    assert refused.reason == "request_id_reused"
+    assert refused.sent is False
+    changed = request(
+        agent_id=OTHER,
+        bot_name="VS Archive batch-000001 doc 415 a02",
+        message=f"changed work {REQUEST_ID}",
+    )
+    mismatched = registry.begin_attempt(
+        changed, occupied_agent_id=AGENT, occupied_bot_name=NAME
+    )
+    assert mismatched is not None
+    assert mismatched.reason == "request_id_reused"
+    opened = registry.begin_attempt(
+        fresh, occupied_agent_id=AGENT, occupied_bot_name=NAME
+    )
+    assert opened is None
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    attempt = next(
+        item
+        for item in stored["attempts"]
+        if item["result"]["request_id"] == REQUEST_ID
+    )
+    assert attempt["result"]["agent_id"] == OTHER
+    assert attempt["result"]["reason"] == "attempt_already_started"
+    assert attempt["superseded"][0]["result"]["reason"] == "prior_user_turns"
+    assert attempt["superseded"][0]["result"]["sent"] is False
+    assert attempt["superseded"][0]["result"]["agent_id"] == AGENT
+    replay = registry.begin_attempt(
+        fresh, occupied_agent_id=AGENT, occupied_bot_name=NAME
+    )
+    assert replay is not None
+    assert replay.replayed is True
+    assert replay.reason == "attempt_already_started"
+    third = request(
+        agent_id="aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+        bot_name="VS Archive batch-000001 doc 415 a03",
+    )
+    blocked = registry.begin_attempt(
+        third, occupied_agent_id=AGENT, occupied_bot_name=NAME
+    )
+    assert blocked is not None
+    assert blocked.reason == "request_id_reused"
+    assert blocked.sent is False
+    reloaded = json.loads(path.read_text(encoding="utf-8"))
+    kept = next(
+        item
+        for item in reloaded["attempts"]
+        if item["result"]["request_id"] == REQUEST_ID
+    )
+    assert len(kept["superseded"]) == 1
+    assert kept["superseded"][0]["result"]["reason"] == "prior_user_turns"
+
+
+def test_unsent_preflight_diagnostics_are_kept(tmp_path: Path) -> None:
+    adapter = GrokDesktopAdapter(
+        registry=ResourceRegistry(tmp_path / "registry.json"),
+        diagnostics_dir=tmp_path / "diag",
+        open_session=lambda: None,  # type: ignore[arg-type, return-value]
+        check_profile=lambda: None,
+    )
+    adapter._write_diagnostics(
+        request(),
+        ExchangeResult(
+            status=ExchangeStatus.ERROR,
+            sent=False,
+            request_id=REQUEST_ID,
+            agent_id=AGENT,
+            reason="prior_user_turns",
+        ),
+    )
+    adapter._write_diagnostics(
+        request(agent_id=OTHER, bot_name="VS Archive batch-000001 doc 415 a02"),
+        ExchangeResult(
+            status=ExchangeStatus.SUCCESS,
+            sent=True,
+            request_id=REQUEST_ID,
+            agent_id=OTHER,
+            reason="sent",
+            reply="kept",
+        ),
+    )
+    kept = json.loads(
+        (tmp_path / "diag" / f"{REQUEST_ID}.not-sent.json").read_text(encoding="utf-8")
+    )
+    current = json.loads(
+        (tmp_path / "diag" / f"{REQUEST_ID}.json").read_text(encoding="utf-8")
+    )
+    assert kept["result"]["reason"] == "prior_user_turns"
+    assert kept["result"]["sent"] is False
+    assert current["result"]["agent_id"] == OTHER
+    assert current["result"]["sent"] is True
 
 
 def test_registry_rejects_corruption_and_survives_concurrent_writers(
@@ -2259,6 +2498,42 @@ def test_startup_failures_stop_only_the_owned_host(tmp_path: Path) -> None:
     )
 
 
+def test_early_powershell_exit_keeps_bounded_stderr_and_exit_code() -> None:
+    host = _Host(_QuietStdout())
+    host.returncode = 1
+    host.stderr = io.StringIO(
+        "New-Item : Could not find a part of the path "
+        "'C:\\\\Users\\\\secret\\\\grok-host.log'.\n"
+        "At line:41 char:1\n"
+        "+ New-Item -ItemType File -Path $LogPath | Out-Null\n"
+        "CategoryInfo : WriteError\n"
+    )
+    fast = {"timeout": 0.2, "cleanup_timeout": 0.05, "shutdown_timeout": 0.05}
+    with pytest.raises(TransportError, match="host closed the pipe") as error:
+        _open_host(host, **fast)
+    text = str(error.value)
+    assert "exit=1" in text
+    assert "stderr=New Item Could not find a part of the path" in text
+    assert "secret" not in text
+    assert "grok-host.log" not in text
+    assert error.value.cleanup == "uncertain"
+    assert classify_host_failure(error.value) == (
+        "host_startup_failed:exit_1:"
+        "New_Item_Could_not_find_a_part_of_the_path:"
+        "host_cleanup_uncertain"
+    )
+    refused = TransportError(
+        "launch not confirmed; exit=0; stderr=New Item; host_cleanup_uncertain"
+    )
+    assert classify_host_failure(refused) == (
+        "launch_not_confirmed:host_cleanup_uncertain"
+    )
+    timed_out = TransportError("startup timeout; exit=-15; host_cleanup_uncertain")
+    assert classify_host_failure(timed_out) == (
+        "host_startup_failed:host_cleanup_uncertain"
+    )
+
+
 def test_thread_start_failure_stops_the_owned_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -2766,3 +3041,226 @@ def test_stale_sidecars_are_not_current_run_evidence(tmp_path: Path) -> None:
         assert host.terminated is False
     finally:
         _stop_sleepers(stale_child)
+
+
+def _idle_poll(texts: list[str], **extra: object) -> dict[str, object]:
+    payload = turn_poll(
+        [],
+        texts[0] if len(texts) == 1 else "",
+        replies=texts,
+        replyStructure="messages" if len(texts) > 1 else "prose",
+        streaming=False,
+        pending=False,
+        failed=False,
+        busy=False,
+    )
+    payload.update(extra)
+    return payload
+
+
+def test_collection_waits_for_one_valid_body_among_earlier_messages() -> None:
+    valid = "VALID-BODY"
+    intro = _idle_poll(["I will read the page.", "Looking at the handwriting."])
+    ready = _idle_poll(["I will read the page.", "Looking at the handwriting.", valid])
+
+    def accept(text: str) -> str | None:
+        if text == valid:
+            return None
+        return "provider output is not JSON"
+
+    session = FakeSession(polls=[intro, intro, ready, ready])
+    result = run_exchange(session, request(), Clock(), accept_reply=accept)
+    assert result.status is ExchangeStatus.SUCCESS
+    assert result.reply == valid
+    assert result.raw_reply == valid
+    assert steps(session).count("submit") == 1
+
+
+def test_zero_messages_and_streaming_do_not_complete() -> None:
+    empty = _idle_poll([], replyStructure="absent")
+    waiting = run_exchange(
+        FakeSession(polls=[empty, empty]),
+        request(),
+        Clock(),
+        poll_timeout=1,
+        accept_reply=lambda _text: "provider output is not JSON",
+    )
+    assert waiting.status is ExchangeStatus.UNCERTAIN
+    assert waiting.reason == "timeout_after_send"
+    assert waiting.reply == ""
+    streaming = _idle_poll(
+        ["partial"],
+        states=["finished"],
+        streaming=True,
+    )
+    held = run_exchange(
+        FakeSession(polls=[streaming, streaming]),
+        request(),
+        Clock(),
+        poll_timeout=1,
+        accept_reply=lambda _text: None,
+    )
+    assert held.status is ExchangeStatus.UNCERTAIN
+    assert held.reason == "timeout_after_send"
+    assert held.reply == "partial"
+    assert "streaming=true" in held.detail
+
+
+def test_identical_replies_are_one_result_and_conflicts_are_ambiguous() -> None:
+    same = _idle_poll(["SAME", "SAME"])
+    duplicate = run_exchange(
+        FakeSession(polls=[same, same]),
+        request(),
+        Clock(),
+        accept_reply=lambda text: None if text == "SAME" else "rejected",
+    )
+    assert duplicate.status is ExchangeStatus.SUCCESS
+    assert duplicate.reply == "SAME"
+    conflict = _idle_poll(["LEFT", "RIGHT"])
+    ambiguous = run_exchange(
+        FakeSession(polls=[conflict]),
+        request(),
+        Clock(),
+        accept_reply=lambda _text: None,
+    )
+    assert ambiguous.status is ExchangeStatus.UNCERTAIN
+    assert ambiguous.reason == "ambiguous_valid_replies"
+    assert ambiguous.reply == ""
+    assert ambiguous.raw_reply == ""
+
+
+def test_malformed_and_wrong_identity_wait_without_a_second_submit() -> None:
+    from transcription_review_agent.grok_desktop.image_dispatch import _reply_problem
+    from transcription_review_agent.review.models import (
+        ChallengeDecision,
+        ChallengeOutput,
+        FirstPassOutput,
+        LineReading,
+        PageTranscription,
+        TextRegion,
+        WorkRequest,
+    )
+
+    sha = "ab" * 32
+    first = WorkRequest.model_validate(
+        {
+            "provider": "grok",
+            "provider_interface": "GROK",
+            "task_id": "batch-000001:415:first_pass:r0:grok:a1",
+            "job_id": "job:batch-000001:415:first_pass:r0:grok:a1",
+            "batch_id": "batch-000001",
+            "document_id": 415,
+            "stage": "first_pass",
+            "attempt": 1,
+            "source_bundle_sha256": sha,
+            "output_relative_path": "first_pass/output/transcription_grok.json",
+            "page_ids": ["page_001"],
+            "forbidden_inputs": ["archive_transcription_of_this_document"],
+        }
+    )
+    challenge = first.model_copy(
+        update={
+            "stage": "challenge",
+            "round_index": 1,
+            "task_id": "batch-000001:415:challenge:r1:grok:a1",
+            "job_id": "job:batch-000001:415:challenge:r1:grok:a1",
+            "output_relative_path": "challenge_round_01/output/challenge_grok.json",
+        }
+    )
+    page = PageTranscription(
+        page_id="page_001",
+        reading_order=1,
+        diplomatic_transcription="line",
+        regions=[
+            TextRegion(
+                region_id="page_001-r01",
+                order=1,
+                lines=[LineReading(line_id="page_001-r01-l01", text="line")],
+            )
+        ],
+        unreadable_spans=[],
+        alternative_readings=[],
+        attention_items=[],
+        coverage={
+            "coverage_complete": True,
+            "unresolved_text_present": False,
+            "examined_region_ids": ["page_001-r01"],
+        },
+        cancellations=[],
+        insertions=[],
+        marginal_notes=[],
+        inaccessible_or_ambiguous=[],
+    )
+    good = FirstPassOutput(
+        provider="grok",
+        provider_interface="GROK",
+        task_id=first.task_id,
+        job_id=first.job_id,
+        batch_id=first.batch_id,
+        document_id=first.document_id,
+        attempt=1,
+        source_bundle_sha256=sha,
+        pages=[page],
+    )
+    wrong = good.model_copy(
+        update={"task_id": "batch-000001:999:first_pass:r0:grok:a1"}
+    )
+    good_text = good.model_dump_json()
+    wrong_text = wrong.model_dump_json()
+    assert _reply_problem(b"{", first) == "provider output is not JSON"
+    assert _reply_problem(wrong_text.encode(), first) == (
+        "provider output does not match the published task"
+    )
+    assert _reply_problem(good_text.encode(), first) is None
+    challenge_good = ChallengeOutput(
+        provider="grok",
+        provider_interface="GROK",
+        task_id=challenge.task_id,
+        job_id=challenge.job_id,
+        batch_id=challenge.batch_id,
+        document_id=challenge.document_id,
+        attempt=1,
+        source_bundle_sha256=sha,
+        round_index=1,
+        decisions=[
+            ChallengeDecision(
+                dispute_id="d1",
+                decision="UNRESOLVED",
+                visual_evidence="the crop does not decide the word",
+            )
+        ],
+    )
+    challenge_text = challenge_good.model_dump_json()
+    assert _reply_problem(b"{", challenge) == (
+        "challenge output does not match the schema"
+    )
+    assert _reply_problem(challenge_text.encode(), challenge) is None
+
+    malformed = _idle_poll(["{not json"])
+    identity = _idle_poll([wrong_text])
+    session = FakeSession(polls=[malformed, identity])
+    result = run_exchange(
+        session,
+        request(),
+        Clock(),
+        poll_timeout=1,
+        accept_reply=lambda text: _reply_problem(text.encode(), first),
+    )
+    assert result.status is ExchangeStatus.UNCERTAIN
+    assert result.reason == "timeout_after_send"
+    assert result.detail.startswith(
+        "validation=provider output does not match the published task"
+    )
+    assert result.reply == wrong_text
+    assert steps(session).count("submit") == 1
+
+    challenge_session = FakeSession(polls=[_idle_poll([challenge_text])] * 2)
+    collected = run_exchange(
+        challenge_session,
+        request(),
+        Clock(),
+        accept_reply=lambda text: _reply_problem(text.encode(), challenge),
+    )
+    assert collected.status is ExchangeStatus.SUCCESS
+    assert collected.raw_reply == challenge_text
+    assert steps(challenge_session).count("submit") == 1

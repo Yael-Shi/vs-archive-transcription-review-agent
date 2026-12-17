@@ -44,7 +44,20 @@ _MAX_ATTACHMENTS = 8
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 _PACKET_NAME = "challenge_packet.txt"
 _FIRST_PASS_PACKET_NAME = "first_pass_packet.txt"
+_JSON_STRING_ESCAPES = (
+    "JSON string escaping is written once, inside the object:\n"
+    "A line break inside a string is a backslash and the letter n, "
+    'as in "line one\\nline two".\n'
+    "A quotation mark inside a string is a backslash and a quotation mark, "
+    'as in "say \\"yes\\"".\n'
+    "A literal backslash inside a string is two backslashes, "
+    'as in "mark\\\\note".\n'
+    "One backslash starts an escape. Two backslashes are a backslash "
+    "character in the transcription. Do not escape an escape.\n"
+    "Do not put a raw line break inside a JSON string.\n"
+)
 _ALREADY_SUBMITTED = "batch-000903.1.challenge.r1.grok.a1"
+_PAGE_ID = re.compile(r"^page_[0-9]{3}$")
 _FILESYSTEM_FACING = re.compile(
     r"[A-Za-z]:\\|write one json file|write nothing|working directory|"
     r"\bshell\b|\bpowershell\b|\bcmd\.exe\b",
@@ -107,10 +120,11 @@ def plan_grok_image_dispatch(
     request = _work_request(task_dir)
     if request.provider != "grok":
         raise ReviewUsageError("grok image dispatch requires the grok task")
-    if request.stage == "challenge" and (task_dir / "input" / "disputes.json").is_file():
-        return _plan_chat_challenge(
-            task_dir, request, packet_dir, transport_request_id
-        )
+    if (
+        request.stage == "challenge"
+        and (task_dir / "input" / "disputes.json").is_file()
+    ):
+        return _plan_chat_challenge(task_dir, request, packet_dir, transport_request_id)
     prompt_path = _contained_file(task_dir, task_dir / "prompt.txt")
     prompt = prompt_path.read_text(encoding="utf-8")
     if _foreign_text(prompt):
@@ -324,6 +338,7 @@ def _first_pass_packet(
         "Chat reply contract:\n"
         "Return exactly one JSON object in the chat and no other text.\n"
         "Do not write a preamble, a progress message, or a Markdown code fence.\n"
+        f"{_JSON_STRING_ESCAPES}"
         "Do not read local filesystem paths. Do not run a command. "
         "Do not write an output file.\n"
         "The page image is the other attachment. Use that image.\n"
@@ -365,7 +380,7 @@ def _plan_chat_challenge(
     disputes = _contained_file(task_dir, task_dir / "input" / "disputes.json")
     schema = _contained_file(task_dir, task_dir / "output_schema.json")
     example = _contained_file(task_dir, task_dir / "output_example.json")
-    images = _task_images(task_dir)
+    images = _challenge_images(task_dir)
     if not images:
         raise ReviewUsageError("grok image dispatch requires a sealed image")
     packet = _challenge_packet(
@@ -387,7 +402,9 @@ def _plan_chat_challenge(
     if packet_path is not None:
         attachments.append(packet_path)
     if len(attachments) > _MAX_ATTACHMENTS:
-        raise ReviewUsageError("grok challenge has more attachments than the composer allows")
+        raise ReviewUsageError(
+            "grok challenge has more attachments than the composer allows"
+        )
     return GrokImageDispatch(
         request_id=request_id,
         message=message,
@@ -459,6 +476,7 @@ def _challenge_packet(
         "Chat reply contract:\n"
         "Return exactly one JSON object in the chat and no other text.\n"
         "Do not write a preamble, a progress message, or a Markdown code fence.\n"
+        f"{_JSON_STRING_ESCAPES}"
         "Do not read local filesystem paths. Do not run a command. "
         "Do not write an output file.\n"
         "The page and crop images are the other attachments. Use those images.\n"
@@ -516,11 +534,12 @@ def _chat_message(
             f"{subject} packet must not be written into the published task"
         )
     directory.mkdir(parents=True, exist_ok=True)
-    path = directory / name
-    _create_exact(path, packet.encode("utf-8"))
+    payload = packet.encode("utf-8")
+    path = _packet_destination(directory, name, payload, request_id)
+    _create_exact(path, payload)
     envelope = (
         f"request_id: {request_id}\n"
-        f"The complete {subject} is the attached file {name}. "
+        f"The complete {subject} is the attached file {path.name}. "
         f"Its sha256 is {digest} and its length is {len(packet.encode('utf-8'))} bytes. "
         "Read that attached file in full. It has not been shortened.\n"
         f"The other attachments are the sealed {images}.\n"
@@ -534,9 +553,34 @@ def _chat_message(
     return envelope, path, digest
 
 
+def _packet_destination(
+    directory: Path, name: str, payload: bytes, request_id: str
+) -> Path:
+    """Keep a packet that already belongs to another attempt.
+
+    The fixed name is used when it is absent or already holds these bytes.
+    A different file stays where it is. ``_create_exact`` still refuses to
+    replace either path with different bytes.
+    """
+
+    path = directory / name
+    if not path.is_file() or path.is_symlink() or path.read_bytes() == payload:
+        return path
+    if validate_request(
+        agent_id="00000000-0000-4000-8000-000000000000",
+        bot_name="pilot",
+        message=f"request_id: {request_id}",
+        request_id=request_id,
+    ):
+        return path
+    return directory / f"{Path(name).stem}.{request_id}{Path(name).suffix}"
+
+
 def _require_chat_text(text: str, label: str) -> None:
     if _FILESYSTEM_FACING.search(text):
-        raise ReviewIntegrityError(f"{label} still tells the model to use the filesystem")
+        raise ReviewIntegrityError(
+            f"{label} still tells the model to use the filesystem"
+        )
 
 
 def _composer_message(prompt: str, request_id: str) -> tuple[str, bool]:
@@ -576,6 +620,96 @@ def _correlation_id(task_id: str) -> str:
     if problem:
         raise ReviewUsageError("task id cannot make a grok request id")
     return request_id
+
+
+def _challenge_images(task_dir: Path) -> tuple[Path, ...]:
+    """Sealed page and crop images for one chat challenge.
+
+    A JPEG full-page fallback has no crop PNG. Its published evidence is the
+    derived page named by the crop record. A different image is not substituted.
+    """
+
+    images = list(_task_images(task_dir))
+    for path in _reused_full_page_images(task_dir):
+        if path not in images:
+            images.append(path)
+    return tuple(images)
+
+
+def _reused_full_page_images(task_dir: Path) -> tuple[Path, ...]:
+    crops = task_dir / "input" / "crops"
+    if not crops.exists():
+        return ()
+    if not crops.is_dir() or crops.is_symlink():
+        raise ReviewIntegrityError("challenge crops are not a real directory")
+    selected: list[Path] = []
+    seen: set[Path] = set()
+    for path in sorted(crops.iterdir()):
+        if path.suffix.lower() != ".json":
+            continue
+        record_path = _contained_file(task_dir, path)
+        try:
+            payload = json.loads(record_path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError as exc:
+            raise ReviewIntegrityError("challenge crop record is not JSON") from exc
+        if (
+            not isinstance(payload, dict)
+            or payload.get("reuses_page_pixels") is not True
+        ):
+            continue
+        image = _verified_reused_page(task_dir, crops, payload)
+        if image not in seen:
+            seen.add(image)
+            selected.append(image)
+    return tuple(selected)
+
+
+def _verified_reused_page(
+    task_dir: Path, crops: Path, payload: dict[str, object]
+) -> Path:
+    if payload.get("window_kind") != "FULL_PAGE_FALLBACK":
+        raise ReviewIntegrityError("a reused page image is not a full-page fallback")
+    page_id = payload.get("page_id")
+    filename = payload.get("image_filename")
+    crop_id = payload.get("crop_id")
+    if (
+        not isinstance(page_id, str)
+        or _PAGE_ID.fullmatch(page_id) is None
+        or not isinstance(filename, str)
+        or not isinstance(crop_id, str)
+        or not crop_id
+        or "/" in crop_id
+        or "\\" in crop_id
+    ):
+        raise ReviewIntegrityError("full-page fallback does not name its page image")
+    derived = payload.get("derived_png_sha256")
+    source = payload.get("source_mime_type", "image/png")
+    if derived is not None or source == "image/jpeg":
+        expected = f"{page_id}.derived.png"
+    else:
+        expected = f"{page_id}.png"
+    if filename != expected:
+        raise ReviewIntegrityError(
+            "full-page fallback does not name its published page image"
+        )
+    sibling = crops / f"{crop_id}.png"
+    if sibling.exists():
+        raise ReviewIntegrityError("full-page fallback also has a separate crop image")
+    image_path = task_dir / "input" / filename
+    if not image_path.is_file():
+        raise ReviewIntegrityError("published full-page image is missing")
+    image = _contained_file(task_dir, image_path)
+    digest = sha256_bytes(image.read_bytes())
+    crop_sha = payload.get("crop_sha256")
+    if not isinstance(crop_sha, str) or digest != crop_sha:
+        raise ReviewIntegrityError(
+            "published full-page image does not match the sealed crop"
+        )
+    if derived is not None and derived != digest:
+        raise ReviewIntegrityError(
+            "published full-page image does not match the derived page"
+        )
+    return image
 
 
 def _task_images(task_dir: Path) -> tuple[Path, ...]:

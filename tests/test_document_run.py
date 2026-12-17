@@ -9,10 +9,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from transcription_review_agent.bundling.hashing import sha256_bytes
+import pytest
+
 from transcription_review_agent.review.config import ReviewConfig
 from transcription_review_agent.review.controller import ReviewController
 from transcription_review_agent.review.document_run import advance_document
+from transcription_review_agent.review.errors import ReviewPolicyError
 from transcription_review_agent.review.models import WorkRequest
 from test_review_workflow import BATCH_ID, DOCUMENT_ID, NOW, OCR, _png, _seal
 from test_desktop_e2e import QUEUE, _fixture, _mount
@@ -215,25 +217,22 @@ def test_resume_preserves_disagreement_and_builds_packet_from_fixtures(
             document / provider / "output" / f"transcription_{provider}.json"
         ).read_bytes() == payload
     packet = tmp_path / "packet"
-    closed = _advance(
-        tmp_path,
-        restarted,
-        closure_mode="SELECTED_ROUNDS_COMPLETE",
-        closure_reason=(
-            "Fixture challenge round is complete. This records no human approval."
-        ),
-        packet_dir=packet,
-    )
-    assert closed.stopped_at == "human_packet_written"
-    assert closed.finalized is True
-    assert closed.blocker is None
-    page = (packet / "index.html").read_text(encoding="utf-8")
-    assert GPT_TEXT in page
-    assert GROK_TEXT in page
-    assert OCR not in page
-    assert "לא נרשמה החלטה" in page or "אין כאן אישור" in page
-    again = _advance(tmp_path, restarted, packet_dir=packet)
-    assert again.ledger_sequence == closed.ledger_sequence
-    assert sha256_bytes((packet / "index.html").read_bytes()) == sha256_bytes(
-        (packet / "index.html").read_bytes()
-    )
+    # Closure used to finalize with no human decision. That skipped the
+    # human-integrated path, so an explicit closure request now stops until
+    # required decisions or abstentions exist.
+    with pytest.raises(ReviewPolicyError, match="human integration blocks closure"):
+        _advance(
+            tmp_path,
+            restarted,
+            closure_mode="SELECTED_ROUNDS_COMPLETE",
+            closure_reason=(
+                "Fixture challenge round is complete. This records no human approval."
+            ),
+            packet_dir=packet,
+        )
+    blocked = _advance(tmp_path, restarted, packet_dir=packet)
+    assert blocked.finalized is False
+    assert blocked.stopped_at == "waiting_for_human"
+    assert blocked.ledger_sequence == collected.ledger_sequence
+    pending_page = (packet / "index.html").read_text(encoding="utf-8")
+    assert "Pending human review" in pending_page

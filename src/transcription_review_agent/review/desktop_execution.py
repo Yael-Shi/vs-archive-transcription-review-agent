@@ -10,6 +10,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Literal
 
+from transcription_review_agent.codex_desktop.execution_boundary import (
+    DesktopContainmentBlocked,
+    require_provider_execution,
+    supervised_authorization_active,
+)
 from transcription_review_agent.review.errors import ReviewUsageError
 
 ProviderName = Literal["gpt", "grok"]
@@ -89,6 +94,22 @@ def assess_review_dispatch(
     if stage not in {"first_pass", "challenge"}:
         raise ReviewUsageError("desktop dispatch covers first_pass and challenge")
     if automatic:
+        try:
+            require_provider_execution()
+        except DesktopContainmentBlocked as exc:
+            return ExecutionAssessment(
+                provider=provider,  # type: ignore[arg-type]
+                stage=stage,
+                executable=False,
+                evidence_class="unsupported",
+                mechanism=(
+                    "codex_app_tools_pipe"
+                    if provider == "gpt"
+                    else "grok_composer_file_input"
+                ),
+                reason=exc.human_message(),
+            )
+        supervised = supervised_authorization_active()
         return ExecutionAssessment(
             provider=provider,  # type: ignore[arg-type]
             stage=stage,
@@ -99,7 +120,12 @@ def assess_review_dispatch(
                 if provider == "gpt"
                 else "grok_composer_file_input"
             ),
-            reason=_AUTOMATIC_REASON[provider],
+            reason=(
+                "Supervised authorization is active for this process. "
+                "It is not graphical containment. " + _AUTOMATIC_REASON[provider]
+                if supervised
+                else _AUTOMATIC_REASON[provider]
+            ),
         )
     if provider == "grok":
         return ExecutionAssessment(

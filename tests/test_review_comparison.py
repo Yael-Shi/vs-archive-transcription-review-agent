@@ -202,8 +202,9 @@ def test_case_spacing_and_quotes_stay_visible_but_are_not_substantive() -> None:
     assert synagogues == [DisputeCategory.PUNCTUATION]
     spaced = _categories(_page("anybody"), _page("any body"))
     assert spaced == [DisputeCategory.PUNCTUATION]
+    # Approved quotation variants are one reading, not a punctuation dispute.
     quoted = _categories(_page("“Hello”"), _page('"Hello"'))
-    assert quoted == [DisputeCategory.PUNCTUATION]
+    assert quoted == []
 
 
 def test_accents_letters_dates_and_names_remain_substantive() -> None:
@@ -319,7 +320,7 @@ def test_complementary_page_numerals_are_one_dispute_and_keep_both_texts() -> No
     by_category = {item.category: item for item in comparison.disputes}
     assert set(by_category) == {
         DisputeCategory.PUNCTUATION,
-        DisputeCategory.MISSING_CONTENT,
+        DisputeCategory.UNALIGNED_TEXT,
     }
     numeral = by_category[DisputeCategory.PUNCTUATION]
     assert numeral.gpt_text == "3"
@@ -327,7 +328,10 @@ def test_complementary_page_numerals_are_one_dispute_and_keep_both_texts() -> No
     assert numeral.substantive is False
     assert numeral.gpt_region_ids == ["margin"]
     assert numeral.grok_region_ids == ["head"]
-    missing = by_category[DisputeCategory.MISSING_CONTENT]
+    # "secret line" shares the post-anchor gap with GPT's unmatched "3".
+    # Failure to pair those spans is not a confirmed omission. The numeral
+    # pair is still collapsed to punctuation below.
+    missing = by_category[DisputeCategory.UNALIGNED_TEXT]
     assert missing.gpt_text == ""
     assert missing.grok_text == "secret line"
     assert missing.substantive is True
@@ -384,13 +388,13 @@ def test_document_104_comparison_keeps_material_disputes_and_exact_text() -> Non
     contains(DisputeCategory.NAME_OR_ENTITY, "Nokrachi", "Nokrashi", substantive=True)
     contains(DisputeCategory.WORDING, "community", "comunity", substantive=True)
     contains(
-        DisputeCategory.MISSING_CONTENT,
+        DisputeCategory.UNALIGNED_TEXT,
         "⟦and⟧ prevented him from ⟦resig⟧ resigning.",
         "",
         substantive=True,
     )
     contains(
-        DisputeCategory.MISSING_CONTENT,
+        DisputeCategory.UNALIGNED_TEXT,
         "",
         "[deleted: [illegible]] prevented him from [deleted: [illegible]]",
         substantive=True,
@@ -410,9 +414,111 @@ def test_document_104_comparison_keeps_material_disputes_and_exact_text() -> Non
         for item in comparison.disputes
         if item.category is DisputeCategory.CANCELLATION_OR_INSERTION
     ]
-    assert [(item.gpt_text, item.grok_text) for item in cancellations] == [("", "the")]
+    # The old ("", "the") row was Grok's page-7 note consumed by the first
+    # plain "the". Both providers mark that deletion on the Israel line, so
+    # the wording dispute already records it. "Palestine" is an insertion
+    # note with two unmarked occurrences; it stays unlinked instead of being
+    # swallowed by the first substantive span.
+    assert [(item.gpt_text, item.grok_text) for item in cancellations] == [
+        ("Palestine", "")
+    ]
+    assert cancellations[0].gpt_region_ids == ["page_004_main"]
+    assert cancellations[0].grok_region_ids == []
+    contains(
+        DisputeCategory.WORDING,
+        "and which was defeated by ⟦the⟧ Israel",
+        "and which was defeated by [deleted: the] Israel",
+        substantive=True,
+    )
     assert sum(item.substantive for item in comparison.disputes) == 86
-    assert len(comparison.disputes) == 138
+    # Four quotation-mark-only rows are representation equivalence, not disputes.
+    assert len(comparison.disputes) == 134
+
+
+def _region(region_id: str, order: int, text: str) -> TextRegion:
+    return TextRegion(
+        region_id=region_id,
+        order=order,
+        lines=[LineReading(line_id=f"{region_id}-l{order}", text=text)],
+    )
+
+
+def _insertion_disputes(comparison):
+    return [
+        item
+        for item in comparison.disputes
+        if item.category is DisputeCategory.CANCELLATION_OR_INSERTION
+    ]
+
+
+def test_shared_region_id_does_not_move_an_apparatus_note_across_providers() -> None:
+    """The same raw region id in two files is not the same region."""
+
+    letter = "J'attends toujours ta réponse à ma lettre."
+    greeting = "Salutations ^à^ tout le monde"
+    plain = "Salutations à tout le monde"
+    grok_note = compare_transcriptions(
+        _output(
+            _page(
+                letter + "\n" + plain,
+                regions=[
+                    _region("page_001-r04", 1, letter),
+                    _region("page_001-r06", 2, plain),
+                ],
+            )
+        ),
+        _output(
+            _page(
+                letter + "\n" + greeting,
+                regions=[
+                    _region("page_001-r02", 1, letter),
+                    _region("page_001-r04", 2, greeting),
+                ],
+                insertions=[ApparatusNote(region_id="page_001-r04", text="à")],
+            ),
+            "grok",
+        ),
+        gpt_sha256=SHA,
+        grok_sha256=SHA,
+    )
+    grok_insertions = _insertion_disputes(grok_note)
+    assert [(item.gpt_text, item.grok_text) for item in grok_insertions] == [("", "à")]
+    placed = grok_insertions[0]
+    assert placed.grok_region_ids == ["page_001-r04"]
+    assert placed.gpt_region_ids == ["page_001-r06"]
+    assert "page_001-r02" not in placed.grok_region_ids
+    assert placed.gpt_text == ""
+
+    gpt_note = compare_transcriptions(
+        _output(
+            _page(
+                letter + "\n" + greeting,
+                regions=[
+                    _region("page_001-r02", 1, letter),
+                    _region("page_001-r04", 2, greeting),
+                ],
+                insertions=[ApparatusNote(region_id="page_001-r04", text="à")],
+            )
+        ),
+        _output(
+            _page(
+                letter + "\n" + plain,
+                regions=[
+                    _region("page_001-r04", 1, letter),
+                    _region("page_001-r06", 2, plain),
+                ],
+            ),
+            "grok",
+        ),
+        gpt_sha256=SHA,
+        grok_sha256=SHA,
+    )
+    gpt_insertions = _insertion_disputes(gpt_note)
+    assert [(item.gpt_text, item.grok_text) for item in gpt_insertions] == [("à", "")]
+    owned = gpt_insertions[0]
+    assert owned.gpt_region_ids == ["page_001-r04"]
+    assert owned.grok_region_ids == ["page_001-r06"]
+    assert "page_001-r04" not in owned.grok_region_ids
 
 
 def test_coverage_gap_stays_visible_without_choosing_a_reading() -> None:

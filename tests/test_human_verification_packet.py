@@ -1227,6 +1227,126 @@ def test_pending_page_uses_each_providers_decision() -> None:
     assert "approved a reading" not in unresolved.lower()
 
 
+def test_pending_review_page_lists_every_dispute_beside_the_page() -> None:
+    from transcription_review_agent.review.human_verification_packet import (
+        _AgreementPage,
+        _pending_agreement_html,
+        _pending_review_html,
+    )
+    from transcription_review_agent.review.models import ReconciledDecision
+
+    dispute_ids = (
+        "dsp_6b319f0ea344747c",
+        "dsp_5c7117c0ef22ae1b",
+        "dsp_a985343ebc6e659c",
+        "dsp_3b667259cfb12941",
+        "dsp_dfc9ecc5439b6c0b",
+        "dsp_d647cc8975d0f9b6",
+        "dsp_d136a74dc363fcfc",
+        "dsp_5e13a40e85916f80",
+    )
+    decisions = []
+    for index, dispute_id in enumerate(dispute_ids):
+        agreed = index % 3 == 1
+        unresolved = not agreed
+        decisions.append(
+            ReconciledDecision(
+                dispute_id=dispute_id,
+                decision="UNRESOLVED" if unresolved else "CANDIDATE_Y",
+                agreed=agreed,
+                result_class="UNRESOLVED" if unresolved else "AUTOMATICALLY_SUPPORTED",
+                basis="PROVIDER_DISAGREEMENT"
+                if unresolved
+                else "DUAL_MODEL_VISUAL_SUPPORT",
+                selected_reading=None if unresolved else "(Mouy), lis-la",
+                candidate_x_text="ב״ה <script>" if index == 6 else "ci-joints",
+                candidate_y_text='ב"ה' if index == 6 else "ci-jointes",
+                gpt_decision="UNRESOLVED" if unresolved else "CANDIDATE_Y",
+                grok_decision=None
+                if index == 5
+                else ("CANDIDATE_Y" if agreed else "THIRD_READING"),
+                gpt_third_reading=None,
+                grok_third_reading=None if agreed else "ci-joints dans un canard",
+                gpt_visual_evidence="gpt evidence for " + dispute_id,
+                grok_visual_evidence="grok evidence for " + dispute_id,
+            )
+        )
+    kwargs = dict(
+        batch_id="batch-000001",
+        document_id=482,
+        page_name="page_001.jpg",
+        page_sha="1c66c8b262efaa71a5e68734adbcc5c54cad4327883c33c873b50b86f6f81a8b",
+        width=3000,
+        height=4000,
+        image_relative="page.jpg",
+        decisions=tuple(decisions),
+    )
+    page = _pending_review_html(**kwargs)
+    assert page == _pending_review_html(**kwargs)
+    markup, script = page.split("<script>", 1)
+    assert markup.count('<article class="case active"') == 1
+    assert markup.count("<article ") == 8
+    assert 'id="prev"' in markup and 'id="next"' in markup
+    assert 'id="zoom-in"' in markup and 'id="fit-page"' in markup
+    assert 'id="focus-region"' in markup
+    assert 'id="export-sidecar"' not in markup
+    assert 'id="mode-draw"' not in markup
+    assert 'id="import-sidecar"' not in markup
+    assert "localization-seed" not in markup
+    assert "bind(" in script and "fitPage" in script
+    assert "https://" not in page and "http://" not in page
+    assert 'class="box"' not in markup and "data-region" not in markup
+    assert "pending-review" not in markup
+    assert "article.case { display: none;" in markup
+    assert "body.pending-review { height: auto;" not in markup
+    assert markup.count('width="3000" height="4000"') == 8
+    assert markup.count('data-native-width="3000"') == 8
+    assert markup.count('data-native-height="4000"') == 8
+    assert markup.count('src="page.jpg"') == 8
+    for dispute_id in dispute_ids:
+        assert f"Dispute {dispute_id}." in markup
+        assert f"gpt evidence for {dispute_id}" in markup
+        assert f"grok evidence for {dispute_id}" in markup
+        assert dispute_id not in script
+    assert markup.count("Status UNRESOLVED") == 5
+    assert markup.count("Result class UNRESOLVED") == 5
+    assert "Model-selected reading: none" in markup
+    assert "Providers agreed." in markup
+    assert "Result class AUTOMATICALLY_SUPPORTED" in markup
+    assert "Agreement is not human verification." in markup
+    assert "not eligible for publication." in markup
+    assert "No selected reading" in markup
+    assert "does not close the dispute" in markup
+    assert "ב״ה &lt;script&gt;" in markup
+    assert "ב&quot;ה" in markup
+    assert "unicode-bidi: plaintext" in markup
+    assert "אין קואורדינטה אמינה" in markup
+    supported = markup[
+        markup.index("dsp_5c7117c0ef22ae1b") : markup.index("dsp_a985343ebc6e659c")
+    ]
+    assert "This page does not approve a reading" in supported
+    agreement = _pending_agreement_html(
+        batch_id="batch-000001",
+        document_id=482,
+        pages=(
+            _AgreementPage(
+                page_id="page_001",
+                name="page_001.jpg",
+                sha256="a" * 64,
+                width=3000,
+                height=4000,
+                image_relative="page.jpg",
+                gpt="שלום",
+                grok="שלום",
+            ),
+        ),
+        differences=(),
+    )
+    assert "body class='pending-review'" in agreement
+    assert "overflow: auto" in agreement
+    assert "<script" not in agreement.lower()
+
+
 def test_page_and_crop_with_the_same_hash_publish_once(tmp_path: Path) -> None:
     from types import SimpleNamespace
 

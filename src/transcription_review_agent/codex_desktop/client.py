@@ -7,11 +7,19 @@ import re
 import time
 import uuid
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
+from transcription_review_agent.codex_desktop.execution_boundary import (
+    SEND_ARGUMENT_KEYS,
+    require_provider_execution,
+)
 from transcription_review_agent.codex_desktop.focus import focus_verdict
 from transcription_review_agent.codex_desktop.framing import FrameError
-from transcription_review_agent.codex_desktop.journal import AttemptJournal
+from transcription_review_agent.codex_desktop.journal import (
+    AttemptJournal,
+    request_fingerprint,
+)
 from transcription_review_agent.codex_desktop.models import (
     CodexRequest,
     CodexResult,
@@ -141,6 +149,51 @@ def _delegation_inputs(turn: dict[str, Any]) -> list[str]:
     return found
 
 
+def turn_used_computer_use(turn: dict[str, Any]) -> bool:
+    """True when this turn's tool identity names Computer Use.
+
+    Only identity fields are checked. Prompt text and other turns are ignored.
+    A match means the call was already recorded. It does not prevent it.
+    """
+
+    items = turn.get("items")
+    if not isinstance(items, list):
+        return False
+    for item in items:
+        if isinstance(item, dict) and _item_is_computer_use(item):
+            return True
+    return False
+
+
+def _item_is_computer_use(item: dict[str, Any]) -> bool:
+    for key in ("namespace", "name", "pluginId", "plugin_id", "server", "tool"):
+        value = item.get(key)
+        if not isinstance(value, str):
+            continue
+        folded = value.casefold()
+        if (
+            "mcp__cua_repl" in folded
+            or "unified-computer-use" in folded
+            or "computer-use@" in folded
+            or folded == "computer-use"
+        ):
+            return True
+    return False
+
+
+def _matching_turns(
+    thread_body: dict[str, Any], request_id: str, dispatch_turn_id: str
+) -> list[dict[str, Any]]:
+    turns = thread_body.get("turns")
+    if not isinstance(turns, list):
+        return []
+    return [
+        turn
+        for turn in turns
+        if isinstance(turn, dict) and _turn_matches(turn, request_id, dispatch_turn_id)
+    ]
+
+
 def _turn_matches(turn: dict[str, Any], request_id: str, dispatch_turn_id: str) -> bool:
     if dispatch_turn_id and _parent_turn_id(turn) == dispatch_turn_id:
         return True
@@ -162,14 +215,7 @@ def attributed_reply(
     contains it. Assistant text, commands, and file paths do not match.
     """
 
-    turns = thread_body.get("turns")
-    if not isinstance(turns, list):
-        return None
-    matches = [
-        turn
-        for turn in turns
-        if isinstance(turn, dict) and _turn_matches(turn, request_id, dispatch_turn_id)
-    ]
+    matches = _matching_turns(thread_body, request_id, dispatch_turn_id)
     if not matches:
         return None
     if len(matches) > 1:
@@ -252,22 +298,30 @@ class CodexDesktopClient:
                 thread_id=request.thread_id,
                 reason=problem,
             )
+        # A stored attempt is local evidence. A new turn is not sent until
+        # graphical containment is established, and no journal row is reserved
+        # for a turn that will not be sent.
+        if self._journal.lookup(request.request_id) is None:
+            require_provider_execution()
         replay = self._journal.reserve(request)
         if replay is not None:
-            if replay.sent and replay.status in {
-                CodexStatus.UNCERTAIN,
-                CodexStatus.TIMEOUT,
-            }:
+            # A recorded timeout stays a timeout. Reading it again and storing
+            # success would look like a completed dispatch. An explicit
+            # recovery record is the only way to keep that reply.
+            if replay.sent and replay.status is CodexStatus.UNCERTAIN:
                 return self._recover(request, replay)
             return replay
+        arguments = {
+            "hostId": "local",
+            "prompt": request.message,
+            "threadId": request.thread_id,
+        }
+        if set(arguments) != SEND_ARGUMENT_KEYS:
+            raise CodexProtocolError("send arguments left the known tool contract")
         params = self._params(
             request,
             tool="send_message_to_thread",
-            arguments={
-                "hostId": "local",
-                "prompt": request.message,
-                "threadId": request.thread_id,
-            },
+            arguments=arguments,
         )
         envelope = str(params["turnId"])
         try:
@@ -317,8 +371,52 @@ class CodexDesktopClient:
             dispatch_turn_id=envelope,
         )
 
+    def recover(self, request: CodexRequest) -> CodexResult:
+        """Read one stored attempt again. This does not send a new message.
+
+        A missing journal row stays uncertain and is not reserved. An uncertain
+        row that was sent is read from the thread. Any other stored result is
+        returned as-is. Timeout records are not turned into a later success.
+        """
+
+        problem = _validate(request)
+        if problem:
+            return CodexResult(
+                status=CodexStatus.ERROR,
+                sent=False,
+                request_id=request.request_id,
+                thread_id=request.thread_id,
+                reason=problem,
+            )
+        stored = self._journal.lookup(request.request_id)
+        if stored is None:
+            return _result(
+                request,
+                CodexStatus.UNCERTAIN,
+                False,
+                reason="recovery_without_attempt",
+                replayed=True,
+            )
+        if stored.fingerprint != request_fingerprint(request):
+            return replace(
+                stored.result,
+                status=CodexStatus.ERROR,
+                sent=False,
+                reason="request_id_reused",
+                replayed=True,
+            )
+        prior = stored.result
+        if prior.sent and prior.status is CodexStatus.UNCERTAIN:
+            return self._recover(request, prior)
+        return replace(prior, replayed=True)
+
     def _recover(self, request: CodexRequest, prior: CodexResult) -> CodexResult:
-        """Read an already submitted turn. This does not send again."""
+        """Read an uncertain send again. This does not send again.
+
+        Timeout attempts are not passed here. This method still replaces the
+        journal entry when a later read succeeds, so it is not a read-only
+        recovery of a preserved timeout.
+        """
 
         return self._await_reply(
             request,
@@ -338,6 +436,11 @@ class CodexDesktopClient:
         dispatch_turn_id: str = "",
     ) -> CodexResult:
         deadline = self._clock() + self._completion_timeout_s
+        # A read that reaches the deadline can still be a snapshot taken
+        # before the turn completed. One immediate reread, with no extra
+        # wait, is the difference between that lag and a real timeout.
+        rechecked_deadline = False
+        saw_computer_use = False
         while True:
             try:
                 body, read_focus_ok = self._read(request)
@@ -401,6 +504,13 @@ class CodexDesktopClient:
                 continue
             focus_ok = focus_ok and read_focus_ok
             try:
+                matches = _matching_turns(body, request.request_id, dispatch_turn_id)
+                if len(matches) > 1:
+                    raise CodexProtocolError(
+                        "more than one Desktop turn matches the send"
+                    )
+                if matches and turn_used_computer_use(matches[0]):
+                    saw_computer_use = True
                 matched = attributed_reply(
                     body, request.request_id, dispatch_turn_id=dispatch_turn_id
                 )
@@ -418,14 +528,21 @@ class CodexDesktopClient:
                 return result
             if matched is not None:
                 turn_id, reply = matched
+                quarantined = saw_computer_use
                 result = _result(
                     request,
-                    CodexStatus.SUCCESS,
+                    CodexStatus.QUARANTINED if quarantined else CodexStatus.SUCCESS,
                     True,
                     reply=reply,
                     raw_reply=reply,
                     turn_id=turn_id,
-                    reason="recovered" if replayed else "",
+                    reason=(
+                        "computer_use_detected"
+                        if quarantined
+                        else "recovered"
+                        if replayed
+                        else ""
+                    ),
                     replayed=replayed,
                     dispatch_turn_id=dispatch_turn_id,
                     focus_preserved=focus_ok,
@@ -433,11 +550,18 @@ class CodexDesktopClient:
                 self._journal.finish(result)
                 return result
             if self._clock() >= deadline:
+                if not rechecked_deadline:
+                    rechecked_deadline = True
+                    continue
                 result = _result(
                     request,
-                    CodexStatus.TIMEOUT,
+                    CodexStatus.UNCERTAIN if saw_computer_use else CodexStatus.TIMEOUT,
                     True,
-                    reason="completion_timeout",
+                    reason=(
+                        "computer_use_detected_turn_open"
+                        if saw_computer_use
+                        else "completion_timeout"
+                    ),
                     replayed=replayed,
                     dispatch_turn_id=dispatch_turn_id,
                     focus_preserved=focus_ok,

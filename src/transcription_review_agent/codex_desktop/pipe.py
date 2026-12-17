@@ -14,9 +14,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from transcription_review_agent.codex_desktop.execution_boundary import (
+    pipe_call_starts_model_turn,
+    require_provider_execution,
+)
 from transcription_review_agent.codex_desktop.focus import parse_observation
 from transcription_review_agent.codex_desktop.framing import MAX_FRAME_BYTES, FrameError
 from transcription_review_agent.codex_desktop.models import FocusObservation
+from transcription_review_agent.windows_powershell import powershell_file_path
 
 ASSETS = Path(__file__).resolve().parent / "assets"
 HELPER = ASSETS / "codex-pipe.ps1"
@@ -126,6 +131,8 @@ class PowershellCodexTransport:
     def call(
         self, method: str, params: dict[str, Any], *, timeout_s: float
     ) -> PipeCall:
+        if pipe_call_starts_model_turn(method, params):
+            require_provider_execution()
         rpc_id = uuid.uuid4().hex
         frame = rpc_body(method, params, rpc_id)
         payload = self._run(
@@ -160,7 +167,7 @@ class PowershellCodexTransport:
             "-ExecutionPolicy",
             "Bypass",
             "-File",
-            str(HELPER),
+            powershell_file_path(HELPER),
         ]
         try:
             completed = subprocess.run(

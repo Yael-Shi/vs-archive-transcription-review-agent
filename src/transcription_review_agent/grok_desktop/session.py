@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, Protocol
 
@@ -22,6 +23,8 @@ from transcription_review_agent.grok_desktop.transcript import (
     focus_expression,
     greeting_view,
     judge_turn,
+    attribution_snapshot,
+    completed_replies,
     poll_expression,
     preflight_expression,
     select_expression,
@@ -67,6 +70,7 @@ def run_exchange(
     *,
     poll_timeout: float = 90.0,
     poll_interval: float = 0.5,
+    accept_reply: Callable[[str], str | None] | None = None,
 ) -> ExchangeResult:
     invalid = validate_request(
         agent_id=request.agent_id,
@@ -80,6 +84,9 @@ def run_exchange(
     seen: list[tuple[str, ...]] = []
     submitted = False
     submit_dispatched = False
+    best_failure = ""
+    best_rank = -1
+    best_body = ""
     try:
         selected = session.evaluate(select_expression(request.agent_id))
         if not isinstance(selected, dict) or selected.get("ok") is not True:
@@ -139,7 +146,13 @@ def run_exchange(
         confirmed_settled: str | None = None
         while True:
             if clock.now() >= deadline:
-                return _timeout(request, seen, last_poll)
+                return _timeout(
+                    request,
+                    seen,
+                    last_poll,
+                    failure=best_failure,
+                    body=best_body,
+                )
             poll = session.evaluate(
                 poll_expression(request.agent_id, request.request_id)
             )
@@ -165,30 +178,31 @@ def run_exchange(
                     request,
                     reason="reply_inconclusive",
                     states_seen=tuple(seen),
+                    detail=attribution_snapshot(poll),
                 )
-            reply_value = poll.get("reply")
-            raw_reply = (
-                reply_value
-                if structure == "prose" and isinstance(reply_value, str)
-                else ""
-            )
+            texts = completed_replies(poll)
+            if texts is None and structure != "inconclusive":
+                texts = []
+            reply = texts[0] if texts and len(texts) == 1 else ""
             reply_chars = poll.get("replyChars")
             reported_over_limit = poll.get("truncated") is True or (
                 isinstance(reply_chars, int) and reply_chars > MAX_REPLY
             )
-            if len(raw_reply) > MAX_REPLY or reported_over_limit:
+            if (
+                texts is not None and any(len(text) > MAX_REPLY for text in texts)
+            ) or reported_over_limit:
                 return _finish(
                     ExchangeStatus.ERROR,
                     True,
                     request,
                     reason=(
                         "reply_oversized"
-                        if len(raw_reply) > MAX_REPLY
+                        if texts is not None
+                        and any(len(text) > MAX_REPLY for text in texts)
                         else "reply_incomplete"
                     ),
                     states_seen=tuple(seen),
                 )
-            reply = raw_reply
             if user_hits > 1:
                 return _finish(
                     ExchangeStatus.UNCERTAIN,
@@ -196,6 +210,7 @@ def run_exchange(
                     request,
                     reason="multiple_user_turns",
                     states_seen=tuple(seen),
+                    detail=attribution_snapshot(poll),
                 )
             phase, refusal = judge_turn(poll, request.agent_id)
             if refusal:
@@ -205,6 +220,7 @@ def run_exchange(
                     request,
                     reason=refusal,
                     states_seen=tuple(seen),
+                    detail=attribution_snapshot(poll),
                 )
             if phase == "failed":
                 return _finish(
@@ -213,7 +229,7 @@ def run_exchange(
                     request,
                     reason="generation_failed",
                     reply=reply,
-                    raw_reply=raw_reply,
+                    raw_reply=reply,
                     states_seen=tuple(seen),
                 )
             if phase == "blocked":
@@ -223,41 +239,62 @@ def run_exchange(
                     request,
                     reason="generation_blocked",
                     reply=reply,
-                    raw_reply=raw_reply,
+                    raw_reply=reply,
                     states_seen=tuple(seen),
                 )
-            if phase == "finished" and user_hits == 1 and reply:
-                return _finish(
-                    ExchangeStatus.SUCCESS,
-                    True,
-                    request,
-                    reply=reply,
-                    raw_reply=raw_reply,
-                    states_seen=tuple(seen),
-                )
-            if phase == "finished" and user_hits == 1:
-                return _finish(
-                    ExchangeStatus.UNCERTAIN,
-                    True,
-                    request,
-                    reason="empty_reply",
-                    raw_reply=raw_reply,
-                    states_seen=tuple(seen),
-                )
-            if phase == "running":
-                saw_active = True
-                confirmed_settled = None
-            elif phase == "settled" and user_hits == 1 and reply:
-                if saw_active or confirmed_settled == reply:
+            if (
+                phase in {"finished", "settled"}
+                and user_hits == 1
+                and texts is not None
+            ):
+                action, selected, failure = _classify_replies(texts, accept_reply)
+                if failure:
+                    rank = _failure_rank(failure)
+                    if rank >= best_rank:
+                        best_rank = rank
+                        best_failure = failure
+                        best_body = selected or best_body
+                if action == "ambiguous":
                     return _finish(
-                        ExchangeStatus.SUCCESS,
+                        ExchangeStatus.UNCERTAIN,
                         True,
                         request,
-                        reply=reply,
-                        raw_reply=raw_reply,
+                        reason="ambiguous_valid_replies",
+                        states_seen=tuple(seen),
+                        detail=attribution_snapshot(poll),
+                    )
+                if action == "success" and selected:
+                    if accept_reply is None:
+                        stable = (
+                            phase == "finished"
+                            or saw_active
+                            or confirmed_settled == selected
+                        )
+                    else:
+                        stable = confirmed_settled == selected
+                    if stable:
+                        return _finish(
+                            ExchangeStatus.SUCCESS,
+                            True,
+                            request,
+                            reply=selected,
+                            raw_reply=selected,
+                            states_seen=tuple(seen),
+                        )
+                    confirmed_settled = selected
+                elif action == "empty" and phase == "finished" and accept_reply is None:
+                    return _finish(
+                        ExchangeStatus.UNCERTAIN,
+                        True,
+                        request,
+                        reason="empty_reply",
                         states_seen=tuple(seen),
                     )
-                confirmed_settled = reply
+                else:
+                    confirmed_settled = None
+            elif phase == "running":
+                saw_active = True
+                confirmed_settled = None
             else:
                 confirmed_settled = None
             clock.sleep(poll_interval)
@@ -271,7 +308,9 @@ def run_exchange(
                     reason="submit_unconfirmed",
                     states_seen=tuple(seen),
                 )
-            return _timeout(request, seen, last_poll)
+            return _timeout(
+                request, seen, last_poll, failure=best_failure, body=best_body
+            )
         return _finish(
             ExchangeStatus.TIMEOUT,
             False,
@@ -426,34 +465,88 @@ def _composer_snapshot(
     )
 
 
+def _failure_rank(reason: str) -> int:
+    """Prefer a parsed identity failure over a schema failure, then raw text."""
+
+    lowered = reason.casefold()
+    if "published task" in lowered or "published disputes" in lowered:
+        return 4
+    if "schema" in lowered or "placeholder" in lowered:
+        return 3
+    if "not json" in lowered:
+        return 1
+    return 2
+
+
+def _classify_replies(
+    texts: list[str],
+    accept_reply: Callable[[str], str | None] | None,
+) -> tuple[str, str, str]:
+    """Choose one completed body, or report that the turn is not acceptable.
+
+    Identical accepted bodies are one reply. Different accepted bodies are
+    ambiguous. The third value is the most informative rejection and the
+    second value is the body that produced it when nothing was accepted.
+    """
+
+    nonempty = [text for text in texts if text != ""]
+    if accept_reply is None:
+        if not nonempty:
+            return "empty", "", ""
+        if all(text == nonempty[0] for text in nonempty):
+            return "success", nonempty[0], ""
+        return "ambiguous", "", ""
+    accepted: list[str] = []
+    best_failure = ""
+    best_rank = -1
+    best_body = ""
+    for text in nonempty:
+        failure = accept_reply(text)
+        if failure is None:
+            if text not in accepted:
+                accepted.append(text)
+            continue
+        rank = _failure_rank(failure)
+        if rank >= best_rank:
+            best_rank = rank
+            best_failure = failure
+            best_body = text
+    if len(accepted) > 1:
+        return "ambiguous", "", ""
+    if len(accepted) == 1:
+        return "success", accepted[0], ""
+    if not nonempty:
+        return "empty", "", ""
+    return "invalid", best_body, best_failure or "empty reply"
+
+
 def _timeout(
     request: ExchangeRequest,
     seen: list[tuple[str, ...]],
     poll: dict[str, Any] | None,
+    *,
+    failure: str = "",
+    body: str = "",
 ) -> ExchangeResult:
     """Keep the last turn snapshot. The status stays uncertain and is not a retry."""
 
-    reply = ""
+    reply = body
     detail = ""
     if isinstance(poll, dict):
         text = poll.get("reply")
         # Only a turn-attributed prose snapshot is stored. An unattributed
         # string stays out of the reply field so it cannot be read as success.
         if (
-            poll.get("attribution") == "turn"
+            not reply
+            and poll.get("attribution") == "turn"
             and poll.get("replyStructure") == "prose"
             and isinstance(text, str)
         ):
             reply = text
-        chars = poll.get("replyChars")
-        shown = chars if isinstance(chars, int) else len(reply)
+        detail = attribution_snapshot(poll)
+    if failure:
         detail = (
-            f"attribution={poll.get('attribution') or ''};"
-            f"streaming={str(poll.get('streaming') is True).lower()};"
-            f"pending={str(poll.get('pending') is True).lower()};"
-            f"failed={str(poll.get('failed') is True).lower()};"
-            f"busy={str(poll.get('busy') is True).lower()};"
-            f"replyChars={shown}"
+            f"validation={failure}" if not detail else f"validation={failure};{detail}"
         )
     return _finish(
         ExchangeStatus.UNCERTAIN,

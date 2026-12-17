@@ -26,8 +26,10 @@ from transcription_review_agent.review.models import (
 )
 from transcription_review_agent.review.paths import document_root
 from transcription_review_agent.review.provider_output_contract import (
+    evidence_assessment_contract_problem,
     template_placeholder_problem,
 )
+from transcription_review_agent.review.runtime import is_evidence_bound_contract
 
 _IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg"}
 
@@ -239,12 +241,20 @@ def _decision_problem(
     got = [item.dispute_id for item in model.decisions]
     if got != required:
         return "challenge decisions do not match the published disputes"
-    if disputes.get("challenge_contract") != "EVIDENCE_BOUND_V1":
+    contract = disputes.get("challenge_contract")
+    if not isinstance(contract, str) or not is_evidence_bound_contract(contract):
         return None
     refs = _published_refs(disputes)
     for decision in model.decisions:
         if decision.evidence_ref is None or decision.evidence_assessment is None:
             return "evidence-bound challenge decision is missing its evidence"
+        assessment_problem = evidence_assessment_contract_problem(
+            contract,
+            decision.evidence_assessment,
+            decision=decision.decision,
+        )
+        if assessment_problem is not None:
+            return assessment_problem
         key = (
             decision.evidence_ref.kind,
             decision.evidence_ref.evidence_id,

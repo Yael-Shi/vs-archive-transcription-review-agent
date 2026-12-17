@@ -12,7 +12,7 @@ import os
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from enum import Enum
 from pathlib import Path
 from typing import IO
@@ -37,6 +37,7 @@ class ResourceKind(str, Enum):
     GROK_BOT = "grok_bot"
     GROK_CHAT = "grok_chat"
     CODEX_EXEC = "codex_exec"
+    CODEX_THREAD = "codex_thread"
 
 
 class ResourceState(str, Enum):
@@ -100,6 +101,7 @@ class ResourceRecord:
 class StoredAttempt:
     fingerprint: str
     result: ExchangeResult
+    superseded: tuple[StoredAttempt, ...] = ()
 
 
 def request_fingerprint(request: ExchangeRequest) -> str:
@@ -120,6 +122,88 @@ def request_fingerprint(request: ExchangeRequest) -> str:
         body, ensure_ascii=False, separators=(",", ":"), sort_keys=True
     )
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _replayed_result(stored: ExchangeResult) -> ExchangeResult:
+    """The stored exchange, marked as a replay. Nothing is sent."""
+
+    return ExchangeResult(
+        status=stored.status,
+        sent=stored.sent,
+        request_id=stored.request_id,
+        agent_id=stored.agent_id,
+        reply=stored.reply,
+        raw_reply=stored.raw_reply,
+        reply_preview=stored.reply_preview,
+        reason=stored.reason or "replayed",
+        states_seen=stored.states_seen,
+        replayed=True,
+        detail=stored.detail,
+        cleanup=stored.cleanup,
+        baseline=stored.baseline,
+    )
+
+
+def _fresh_bot_for_unsent_preflight(
+    existing: StoredAttempt,
+    request: ExchangeRequest,
+    *,
+    occupied_agent_id: str,
+    occupied_bot_name: str,
+) -> bool:
+    """True when this is the same unsent work moved off the occupied bot.
+
+    The stored refusal stays archived by the caller. A sent attempt, a
+    different message, or an unnamed bot is not replaced.
+    """
+
+    if not occupied_agent_id or not occupied_bot_name.strip():
+        return False
+    result = existing.result
+    if (
+        result.sent
+        or result.reason != "prior_user_turns"
+        or result.status is not ExchangeStatus.ERROR
+        or result.agent_id != occupied_agent_id
+    ):
+        return False
+    occupied_name = " ".join(occupied_bot_name.split())
+    proposed_name = " ".join(request.bot_name.split())
+    if request.agent_id == occupied_agent_id or proposed_name == occupied_name:
+        return False
+    occupied = replace(request, agent_id=occupied_agent_id, bot_name=occupied_bot_name)
+    return request_fingerprint(occupied) == existing.fingerprint
+
+
+def _attempt_to_json(attempt: StoredAttempt) -> dict[str, object]:
+    payload: dict[str, object] = {
+        "fingerprint": attempt.fingerprint,
+        "result": _result_to_json(attempt.result),
+    }
+    if attempt.superseded:
+        payload["superseded"] = [_attempt_to_json(item) for item in attempt.superseded]
+    return payload
+
+
+def _superseded(payload: object) -> tuple[StoredAttempt, ...]:
+    if payload == []:
+        return ()
+    if not isinstance(payload, list):
+        raise RegistryError("attempt history is invalid")
+    items: list[StoredAttempt] = []
+    for item in payload:
+        if not isinstance(item, dict):
+            raise RegistryError("attempt history is invalid")
+        fingerprint = item.get("fingerprint")
+        result_payload = item.get("result")
+        if (
+            not isinstance(fingerprint, str)
+            or len(fingerprint) != 64
+            or not isinstance(result_payload, dict)
+        ):
+            raise RegistryError("attempt history is invalid")
+        items.append(StoredAttempt(fingerprint, _result_from_json(result_payload)))
+    return tuple(items)
 
 
 class ResourceRegistry:
@@ -187,12 +271,21 @@ class ResourceRegistry:
             self._commit()
             return record
 
-    def begin_attempt(self, request: ExchangeRequest) -> ExchangeResult | None:
+    def begin_attempt(
+        self,
+        request: ExchangeRequest,
+        *,
+        occupied_agent_id: str = "",
+        occupied_bot_name: str = "",
+    ) -> ExchangeResult | None:
         """Reserve ``request_id`` before any CDP call.
 
         The same fingerprint replays the stored result and does not send.
         A different message, bot, or document under that id is rejected and
-        the stored attempt is left unchanged.
+        the stored attempt is left unchanged. The one exception is an unsent
+        ``prior_user_turns`` refusal: the same work may be reserved for a
+        different bot when the caller names the occupied bot, and the refusal
+        is kept.
         """
 
         fingerprint = request_fingerprint(request)
@@ -201,30 +294,37 @@ class ResourceRegistry:
             existing = self._attempts.get(request.request_id)
             if existing is not None:
                 if existing.fingerprint != fingerprint:
-                    return ExchangeResult(
-                        status=ExchangeStatus.ERROR,
-                        sent=False,
+                    if not _fresh_bot_for_unsent_preflight(
+                        existing,
+                        request,
+                        occupied_agent_id=occupied_agent_id,
+                        occupied_bot_name=occupied_bot_name,
+                    ):
+                        return ExchangeResult(
+                            status=ExchangeStatus.ERROR,
+                            sent=False,
+                            request_id=request.request_id,
+                            agent_id=request.agent_id,
+                            reason="request_id_reused",
+                            replayed=True,
+                        )
+                    archived = StoredAttempt(existing.fingerprint, existing.result)
+                    placeholder = ExchangeResult(
+                        status=ExchangeStatus.UNCERTAIN,
+                        sent=True,
                         request_id=request.request_id,
                         agent_id=request.agent_id,
-                        reason="request_id_reused",
-                        replayed=True,
+                        reason="attempt_already_started",
                     )
+                    self._attempts[request.request_id] = StoredAttempt(
+                        fingerprint,
+                        placeholder,
+                        superseded=existing.superseded + (archived,),
+                    )
+                    self._commit()
+                    return None
                 stored = existing.result
-                return ExchangeResult(
-                    status=stored.status,
-                    sent=stored.sent,
-                    request_id=stored.request_id,
-                    agent_id=stored.agent_id,
-                    reply=stored.reply,
-                    raw_reply=stored.raw_reply,
-                    reply_preview=stored.reply_preview,
-                    reason=stored.reason or "replayed",
-                    states_seen=stored.states_seen,
-                    replayed=True,
-                    detail=stored.detail,
-                    cleanup=stored.cleanup,
-                    baseline=stored.baseline,
-                )
+                return _replayed_result(stored)
             placeholder = ExchangeResult(
                 status=ExchangeStatus.UNCERTAIN,
                 sent=True,
@@ -235,6 +335,38 @@ class ResourceRegistry:
             self._attempts[request.request_id] = StoredAttempt(fingerprint, placeholder)
             self._commit()
             return None
+
+    def replay_attempt(
+        self,
+        request: ExchangeRequest,
+        *,
+        occupied_agent_id: str = "",
+        occupied_bot_name: str = "",
+    ) -> ExchangeResult | None:
+        """Return the stored attempt without reserving or sending.
+
+        ``occupied_agent_id`` and ``occupied_bot_name`` are accepted so callers
+        share the ``begin_attempt`` signature. They do not authorize a new
+        reservation. A missing attempt returns None.
+        """
+
+        del occupied_agent_id, occupied_bot_name
+        fingerprint = request_fingerprint(request)
+        with self._locked():
+            self._reload()
+            existing = self._attempts.get(request.request_id)
+            if existing is None:
+                return None
+            if existing.fingerprint != fingerprint:
+                return ExchangeResult(
+                    status=ExchangeStatus.ERROR,
+                    sent=False,
+                    request_id=request.request_id,
+                    agent_id=request.agent_id,
+                    reason="request_id_reused",
+                    replayed=True,
+                )
+            return _replayed_result(existing.result)
 
     def finish_attempt(self, result: ExchangeResult) -> None:
         with self._locked():
@@ -248,7 +380,7 @@ class ResourceRegistry:
             ):
                 raise RegistryError("attempt identity changed")
             self._attempts[result.request_id] = StoredAttempt(
-                existing.fingerprint, result
+                existing.fingerprint, result, existing.superseded
             )
             self._commit()
 
@@ -311,7 +443,9 @@ class ResourceRegistry:
             result = _result_from_json(result_payload)
             if result.request_id in loaded_attempts:
                 raise RegistryError("duplicate request id")
-            loaded_attempts[result.request_id] = StoredAttempt(fingerprint, result)
+            loaded_attempts[result.request_id] = StoredAttempt(
+                fingerprint, result, _superseded(item.get("superseded", []))
+            )
         return loaded_resources, loaded_attempts
 
     def _commit(self) -> None:
@@ -325,11 +459,7 @@ class ResourceRegistry:
         payload = {
             "resources": [record.to_json() for record in self._resources.values()],
             "attempts": [
-                {
-                    "fingerprint": attempt.fingerprint,
-                    "result": _result_to_json(attempt.result),
-                }
-                for attempt in self._attempts.values()
+                _attempt_to_json(attempt) for attempt in self._attempts.values()
             ],
         }
         self.path.parent.mkdir(parents=True, exist_ok=True)

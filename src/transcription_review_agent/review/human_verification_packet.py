@@ -52,6 +52,7 @@ from transcription_review_agent.review.visual_localization import (
     VisualProposalSidecar,
     bind_visual_proposals,
     export_visual_proposals,
+    proposal_withheld_for_uncertain_occurrence,
 )
 from transcription_review_agent.review.learning_export import (
     EvidenceRefRecord,
@@ -127,6 +128,8 @@ article.case.active { display: block; }
 .sheet .proposal { border: 2px dashed #2f5f8a; background: rgba(47, 95, 138, .1); }
 .sheet .confirmed { border: 2px solid #2f6f5e; background: rgba(47, 111, 94, .1); }
 .sheet .focused { outline: 3px solid #c47b2b; outline-offset: 2px; }
+.banner, .notice { unicode-bidi: plaintext; text-align: start; }
+.banner { margin: 0 0 .55rem; padding: .4rem .65rem; background: #f6e7c8; border-radius: 8px; }
 .proposal-caption, .confirmed-caption { display: none; position: absolute; inset-inline-start: 0; bottom: 100%; color: #fff; font: 12px/1.2 "Segoe UI", Arial, sans-serif; padding: 1px 5px; white-space: nowrap; }
 .focused > .proposal-caption, .focused > .confirmed-caption { display: block; }
 .proposal-caption { background: #2f5f8a; }
@@ -162,6 +165,27 @@ img.crop { max-width: 100%; height: auto; }
 }
 """
 
+# ``_STYLE`` is the one-case shell shared by the verification packet and the
+# reconciled pending page. The agreement page still lists every block at
+# once and has no case script, so these overrides keep that document
+# scrollable. They do not draw a region.
+_PENDING_REVIEW_STYLE = """
+body.pending-review { height: auto; min-height: 100%; overflow: auto; display: block; }
+body.pending-review main { display: block; min-height: 0; }
+body.pending-review .pending-head { padding: .75rem 1rem .15rem; }
+body.pending-review .pending-columns { display: grid; grid-template-columns: minmax(18rem, .92fr) minmax(0, 1.08fr); grid-template-areas: "text image"; align-items: start; gap: .5rem; }
+body.pending-review .pending-cases { grid-area: text; min-width: 0; }
+body.pending-review article.case, body.pending-review article.case.active { display: block; height: auto; margin: .75rem; padding: .85rem 1rem 1rem; background: #fffdf8; border: 1px solid #e4d8c6; border-radius: 10px; }
+body.pending-review .banner { margin: 0 0 .55rem; padding: .4rem .65rem; background: #f6e7c8; border-radius: 8px; unicode-bidi: plaintext; text-align: start; }
+body.pending-review .reading-text { white-space: pre-wrap; unicode-bidi: plaintext; text-align: start; overflow-wrap: anywhere; margin: .25rem 0; }
+body.pending-review .pending-columns > .viewport { grid-area: image; position: sticky; top: 0; height: 100vh; max-height: 100vh; overflow: auto; }
+@media (max-width: 720px) {
+  body.pending-review .pending-columns { grid-template-columns: 1fr; grid-template-areas: "image" "text"; }
+  body.pending-review .pending-columns > .viewport { position: static; height: 46vh; }
+  body.pending-review .readings { grid-template-columns: 1fr; }
+}
+"""
+
 _SCRIPT = r"""
 (function () {
   var SCALE = 1000000;
@@ -185,6 +209,11 @@ _SCRIPT = r"""
   function ident(article) { return article.getAttribute("data-candidate-id") || ""; }
 
   function matches(article) {
+    if (article.getAttribute("data-requirement") === "technical_equivalence") {
+      var technical = document.getElementById("show-technical");
+      if (!technical || !technical.checked) return false;
+    }
+    if (!docFilter || !categoryFilter || !pilotFilter) return true;
     if (docFilter.value !== "all" && article.getAttribute("data-document") !== docFilter.value) {
       return false;
     }
@@ -230,9 +259,10 @@ _SCRIPT = r"""
 
   function paint(article) {
     var sheet = article.querySelector(".sheet");
+    var status = article.querySelector(".loc-status");
+    if (!sheet || !status) return;
     var existing = sheet.querySelector(".mark.human");
     if (existing) existing.remove();
-    var status = article.querySelector(".loc-status");
     var mark = marks[ident(article)];
     if (!mark) {
       status.textContent = "לא סומן מיקום.";
@@ -259,7 +289,7 @@ _SCRIPT = r"""
     }
   }
 
-  function focusBox(article, kind, region) {
+  function focusBox(article, kind, region, keepAutomatic) {
     var selector = kind === "confirmed" ? ".confirmed" : ".proposal";
     var boxes = article.querySelectorAll(selector);
     var box = null;
@@ -292,19 +322,41 @@ _SCRIPT = r"""
     );
     zoom = Math.max(fit, Math.min(1.8, padded));
     if (!isFinite(zoom) || zoom <= 0) zoom = fit || 1;
-    userAdjusted = true;
+    userAdjusted = !keepAutomatic;
     applyZoom(article);
     var cx = ((nx + nw / 2) / SCALE) * sheet.offsetWidth;
     var cy = ((ny + nh / 2) / SCALE) * sheet.offsetHeight;
     viewport.scrollLeft = Math.max(0, cx - viewport.clientWidth / 2);
     viewport.scrollTop = Math.max(0, cy - viewport.clientHeight / 2);
     box.classList.add("focused");
-    setView(kind === "confirmed"
-      ? "מוצג המיקום שאושר בעמוד, עם השורות סביבו. הקריאה לא אומתה."
-      : "מוצגת הצעת המיקום, עם השורות סביבה. ההצעה לא מאשרת את הקריאה.");
+    var several = article.querySelectorAll(selector).length > 1;
+    if (kind === "confirmed") {
+      setView("מוצג המיקום שאושר בעמוד, עם השורות סביבו. הקריאה לא אומתה.");
+    } else if (several) {
+      setView("מוצגת הצעה אחת מתוך כמה. היא לא קובעת את המקום המדויק ואינה מאשרת את הקריאה.");
+    } else {
+      setView("מוצגת הצעת המיקום, עם השורות סביבה. ההצעה לא מאשרת את הקריאה.");
+    }
+  }
+
+  function focusUnique(article) {
+    if (!article || article.getAttribute("data-auto-focus") !== "1") return false;
+    if (article.getAttribute("data-location-status") === "AMBIGUOUS") return false;
+    var confirmed = article.querySelectorAll(".confirmed");
+    var proposals = article.querySelectorAll(".proposal");
+    if (confirmed.length === 1 && proposals.length === 0) {
+      focusBox(article, "confirmed", confirmed[0].getAttribute("data-region") || "0", true);
+      return true;
+    }
+    if (confirmed.length === 0 && proposals.length === 1) {
+      focusBox(article, "proposal", proposals[0].getAttribute("data-region") || "0", true);
+      return true;
+    }
+    return false;
   }
 
   function show(index) {
+    if (typeof window.vsResetOverlay === "function") window.vsResetOverlay();
     var visible = visibleIndexes();
     if (visible.length === 0) {
       cases.forEach(function (article) { article.classList.remove("active"); });
@@ -321,21 +373,42 @@ _SCRIPT = r"""
     var current = cases[active];
     var meta = document.getElementById("case-meta");
     if (meta) {
+      var queueLabel = current.getAttribute("data-queue-label") || "";
       meta.textContent = "מסמך " + current.getAttribute("data-document")
-        + " · עמוד " + (current.getAttribute("data-page-label") || "");
+        + " · עמוד " + (current.getAttribute("data-page-label") || "")
+        + (queueLabel ? " · " + queueLabel : "");
     }
-    document.getElementById("mode-draw").disabled = current.getAttribute("data-pilot") !== "1";
+    var drawMode = document.getElementById("mode-draw");
+    if (drawMode) drawMode.disabled = current.getAttribute("data-pilot") !== "1";
     if (current.getAttribute("data-pilot") !== "1") mode = "pan";
     userAdjusted = false;
     setView("מוצג העמוד כולו.");
     paint(current);
     function showPage() {
       if (cases[active] !== current || userAdjusted) return;
+      if (focusUnique(current)) return;
       fitPage(current);
+      var locationStatus = current.getAttribute("data-location-status") || "";
+      if (locationStatus === "AMBIGUOUS") {
+        setView("יש כמה הצעות מיקום. האזור המדויק לא נקבע. בחרו הצעה או עיינו בעמוד כולו.");
+      } else if (locationStatus === "NOT_FOUND") {
+        setView("לא נקבע אזור מתאים. מוצג העמוד כולו. אין תיבה.");
+      } else if (locationStatus === "ERROR") {
+        if (current.getAttribute("data-withheld-reason") === "occurrence_identity") {
+          setView("לא ניתן היה לזהות בוודאות לאיזה מופע בטקסט מתייחסת המחלוקת, ולכן לא מוצג מיקום משוער.");
+        } else {
+          setView("בקשת המיקום נכשלה. מוצג העמוד כולו. אין תיבה.");
+        }
+      } else if (locationStatus === "MISSING") {
+        setView("עדיין לא בוצע איתור. מוצג העמוד כולו. אין תיבה.");
+      } else {
+        setView("מוצג העמוד כולו.");
+      }
     }
     var image = current.querySelector("img.page");
     if (image && !image.complete) image.addEventListener("load", showPage, {once: true});
     showPage();
+    requestAnimationFrame(function () { requestAnimationFrame(showPage); });
     try { history.replaceState(null, "", "#" + current.id); } catch (error) { location.hash = current.id; }
     function pinTop() {
       var scroller = document.scrollingElement;
@@ -343,9 +416,16 @@ _SCRIPT = r"""
     }
     pinTop();
     requestAnimationFrame(pinTop);
+    if (typeof window.vsAfterShow === "function") window.vsAfterShow();
   }
 
   function step(delta) {
+    if (
+      typeof window.vsBeforeStep === "function" &&
+      window.vsBeforeStep({type: "delta", delta: delta}) === false
+    ) {
+      return;
+    }
     var visible = visibleIndexes();
     if (visible.length === 0) return;
     var place = visible.indexOf(active);
@@ -452,14 +532,27 @@ _SCRIPT = r"""
     saveState.textContent = "הסימונים נטענו רק לטאב הזה. ייצאו אותם כדי לשמור קובץ. סגירת הדף מוחקת את העותק שבטאב.";
   }
 
+  function overlayOwnsPointer(event) {
+    var gesture = window.vsGesture;
+    if (gesture && gesture.owner === "overlay" && gesture.pointerId === event.pointerId) return true;
+    var node = event.target;
+    if (!node || !node.closest) return false;
+    var box = node.closest(".proposal");
+    if (!box) return false;
+    var owner = box.closest("article");
+    return !owner || !owner.classList.contains("overlay-hidden");
+  }
+
   cases.forEach(function (article) {
     var viewport = article.querySelector(".viewport");
     var sheet = article.querySelector(".sheet");
+    if (!viewport || !sheet) return;
     var pan = null;
     var draw = null;
     var draft = null;
     viewport.addEventListener("pointerdown", function (event) {
       if (event.button !== 0) return;
+      if (overlayOwnsPointer(event)) return;
       if (mode === "draw" && article.getAttribute("data-pilot") === "1") {
         var origin = point(sheet, event);
         draw = {x: origin.x, y: origin.y, pointer: event.pointerId};
@@ -472,8 +565,10 @@ _SCRIPT = r"""
       }
       pan = {x: event.clientX, y: event.clientY, left: viewport.scrollLeft, top: viewport.scrollTop, pointer: event.pointerId};
       viewport.setPointerCapture(event.pointerId);
+      event.preventDefault();
     });
     viewport.addEventListener("pointermove", function (event) {
+      if (overlayOwnsPointer(event)) return;
       if (draw && event.pointerId === draw.pointer) {
         var current = point(sheet, event);
         var x = Math.min(draw.x, current.x);
@@ -542,41 +637,51 @@ _SCRIPT = r"""
     });
   });
 
-  document.getElementById("prev").addEventListener("click", function () { step(-1); });
-  document.getElementById("next").addEventListener("click", function () { step(1); });
-  [docFilter, categoryFilter, pilotFilter].forEach(function (node) {
+  function bind(id, type, handler) {
+    var node = document.getElementById(id);
+    if (node) node.addEventListener(type, handler);
+  }
+
+  bind("prev", "click", function () { step(-1); });
+  bind("next", "click", function () { step(1); });
+  var technicalToggle = document.getElementById("show-technical");
+  [docFilter, categoryFilter, pilotFilter, technicalToggle].forEach(function (node) {
+    if (!node) return;
     node.addEventListener("change", function () { show(active); });
   });
-  document.getElementById("zoom-in").addEventListener("click", function () {
+  bind("zoom-in", "click", function () {
     userAdjusted = true;
     zoom = Math.min(2.4, zoom * 1.25);
     applyZoom(cases[active]);
   });
-  document.getElementById("zoom-out").addEventListener("click", function () {
+  bind("zoom-out", "click", function () {
     userAdjusted = true;
     zoom = Math.max(0.08, zoom / 1.25);
     applyZoom(cases[active]);
   });
-  document.getElementById("fit-page").addEventListener("click", function () {
+  bind("fit-page", "click", function () {
     userAdjusted = false;
     fitPage(cases[active]);
     setView("מוצג העמוד כולו.");
   });
-  document.getElementById("focus-region").addEventListener("click", function () {
+  bind("focus-region", "click", function () {
     var current = cases[active];
+    var ambiguous = current.getAttribute("data-location-status") === "AMBIGUOUS";
     if (current.querySelector(".confirmed")) focusBox(current, "confirmed", "0");
-    else if (current.querySelector(".proposal")) focusBox(current, "proposal", "0");
+    else if (current.querySelector(".proposal") && !ambiguous) focusBox(current, "proposal", "0");
     else {
       userAdjusted = false;
       fitPage(current);
-      setView("אין אזור מסומן. מוצג העמוד כולו.");
+      setView(ambiguous
+        ? "יש כמה הצעות. בחרו הצעה מהרשימה. אף אחת לא נקבעה כמיקום יחיד."
+        : "אין אזור מסומן. מוצג העמוד כולו.");
     }
   });
-  document.getElementById("mode-pan").addEventListener("click", function () { mode = "pan"; });
-  document.getElementById("mode-draw").addEventListener("click", function () {
+  bind("mode-pan", "click", function () { mode = "pan"; });
+  bind("mode-draw", "click", function () {
     if (cases[active].getAttribute("data-pilot") === "1") mode = "draw";
   });
-  document.getElementById("export-sidecar").addEventListener("click", function () {
+  bind("export-sidecar", "click", function () {
     var payload = {
       schema_version: "dispute-localization-v1",
       packet_role: "MANUAL_LOCALIZATION_SIDECAR",
@@ -591,7 +696,7 @@ _SCRIPT = r"""
     link.click();
     saveState.textContent = "ההורדה של localization.json התחילה. זה לא אישור שהקובץ נשמר. אם הקובץ לא הופיע, ייצאו שוב. סגירת הטאב מוחקת את הסימונים שבדף.";
   });
-  document.getElementById("import-sidecar").addEventListener("change", function (event) {
+  bind("import-sidecar", "change", function (event) {
     var file = event.target.files && event.target.files[0];
     if (!file) return;
     var reader = new FileReader();
@@ -605,6 +710,11 @@ _SCRIPT = r"""
       event.target.value = "";
     };
     reader.readAsText(file);
+  });
+
+  window.addEventListener("resize", function () {
+    if (userAdjusted || !cases[active]) return;
+    fitPage(cases[active]);
   });
 
   window.addEventListener("beforeunload", function (event) {
@@ -628,6 +738,8 @@ _SCRIPT = r"""
   var hash = location.hash.replace("#", "");
   var start = cases.findIndex(function (article) { return article.id === hash; });
   show(start === -1 ? 0 : start);
+  window.vsShowCase = show;
+  window.vsStepCase = step;
 })();
 """
 
@@ -854,8 +966,10 @@ def build_pending_review_packet(
 ) -> Path:
     """Write a review page for a reconciled document that is still open.
 
-    This copies the sealed page and the recorded challenge decisions. It does
-    not close the dispute, finalize the document, or approve a reading.
+    The page reuses the verification viewer's case navigation and image
+    zoom. It copies the sealed page and the recorded challenge decisions.
+    It does not close the dispute, finalize the document, approve a
+    reading, or export a localization mark.
     """
 
     _state, document = controller._require_document(batch_id, document_id)
@@ -1061,7 +1175,9 @@ def _pending_agreement_html(
     )
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
-        f"<title>Pending review {_esc(batch_id)}</title><style>{_STYLE}</style></head><body>"
+        f"<title>Pending review {_esc(batch_id)}</title>"
+        f"<style>{_STYLE}{_PENDING_REVIEW_STYLE}</style></head>"
+        "<body class='pending-review'>"
         f"<main><p class='kicker'>Batch {_esc(batch_id)} · document {document_id} · "
         f"{len(pages)} page(s)</p>"
         "<article class='case active'>"
@@ -1102,6 +1218,30 @@ def _provider_reading(
     if isinstance(recorded, str) and recorded:
         return recorded
     return "No selected reading"
+
+
+def _comparison_nav_controls() -> list[str]:
+    """Shared case navigation and image controls.
+
+    Localization filters and mark export stay in the verification packet.
+    A pending page uses this strip and does not approve or close anything.
+    """
+
+    return [
+        '<button type="button" id="prev">הקודם</button>',
+        '<div class="progress">',
+        '<span id="position">1 מתוך 1</span>',
+        '<span id="case-meta"></span>',
+        '<span id="view-status"></span>',
+        "</div>",
+        '<button type="button" id="next">הבא</button>',
+        '<div class="view-controls">',
+        '<button type="button" id="fit-page">עמוד מלא</button>',
+        '<button type="button" id="focus-region">מיקוד על המחלוקת</button>',
+        '<button type="button" id="zoom-out">התרחקות</button>',
+        '<button type="button" id="zoom-in">התקרבות</button>',
+        "</div>",
+    ]
 
 
 def _pending_status(item: ReconciledDecision) -> str:
@@ -1221,6 +1361,78 @@ def _unsafe_packet_name(name: str) -> bool:
     )
 
 
+def _pending_case_html(
+    item: ReconciledDecision,
+    *,
+    rank: int,
+    total: int,
+    batch_id: str,
+    document_id: int,
+    page_name: str,
+    page_sha: str,
+    width: int,
+    height: int,
+    image_relative: str,
+    active: bool,
+) -> str:
+    """One open dispute beside the full sealed page.
+
+    Reconciled decisions do not carry a box. The sheet has no overlay.
+    """
+
+    active_class = "case active" if active else "case"
+    return "\n".join(
+        [
+            f'<article class="{active_class}" id="case-{_esc(item.dispute_id)}" '
+            f'data-document="{document_id}" '
+            f'data-page-id="{_esc(page_name)}" '
+            f'data-page-sha="{_esc(page_sha)}" '
+            f'data-page-width="{width}" '
+            f'data-page-height="{height}" '
+            f'data-pilot="0" '
+            f'data-page-label="{_esc(page_name)}">',
+            '<div class="layout">',
+            '<div class="read">',
+            f'<p class="kicker">מקרה {rank} מתוך {total} · Batch {_esc(batch_id)} · '
+            f"מסמך {document_id} · {_esc(page_name)} · {width}×{height}</p>",
+            f'<p class="kicker">Page SHA-256 {_esc(page_sha)}</p>',
+            '<p class="banner">Pending human review. No reading is approved.</p>',
+            f'<p class="notice">Dispute {_esc(item.dispute_id)}. Status {_esc(item.decision)}. '
+            "This page does not close the dispute.</p>",
+            f'<p class="notice">{_esc(_pending_status(item))}</p>',
+            '<div class="readings">',
+            "<div>",
+            "<h3>GPT</h3>",
+            f'<p class="who">{_esc(item.gpt_decision or "")}</p>',
+            _reading(_provider_reading(item, "gpt")),
+            _reading(item.gpt_visual_evidence or ""),
+            "</div>",
+            "<div>",
+            "<h3>Grok</h3>",
+            f'<p class="who">{_esc(item.grok_decision or "")}</p>',
+            _reading(_provider_reading(item, "grok")),
+            _reading(item.grok_visual_evidence or ""),
+            "</div>",
+            "</div>",
+            "<h3>Candidate X</h3>",
+            _reading(item.candidate_x_text or ""),
+            "<h3>Candidate Y</h3>",
+            _reading(item.candidate_y_text or ""),
+            "</div>",
+            '<div class="viewport">',
+            f'<div class="sheet" data-native-width="{width}" '
+            f'data-native-height="{height}" style="width:100%">',
+            f'<img class="page" src="{_esc(image_relative)}" '
+            f'width="{width}" height="{height}" '
+            'alt="Sealed source page. Pending human review.">',
+            "</div>",
+            "</div>",
+            "</div>",
+            "</article>",
+        ]
+    )
+
+
 def _pending_review_html(
     *,
     batch_id: str,
@@ -1232,42 +1444,67 @@ def _pending_review_html(
     image_relative: str,
     decisions: Sequence[ReconciledDecision],
 ) -> str:
-    sections = []
-    for item in decisions:
-        sections.append(
-            "<article class='case active'>"
-            "<p class='banner'>Pending human review. No reading is approved.</p>"
-            f"<p>Dispute {_esc(item.dispute_id)}. Status {_esc(item.decision)}. "
-            "This page does not close the dispute.</p>"
-            f"<p>{_esc(_pending_status(item))}</p>"
-            "<div class='readings'>"
-            "<div><h3>GPT</h3>"
-            f"<p>{_esc(item.gpt_decision or '')}</p>"
-            f"<p>{_esc(_provider_reading(item, 'gpt'))}</p>"
-            f"<p>{_esc(item.gpt_visual_evidence or '')}</p></div>"
-            "<div><h3>Grok</h3>"
-            f"<p>{_esc(item.grok_decision or '')}</p>"
-            f"<p>{_esc(_provider_reading(item, 'grok'))}</p>"
-            f"<p>{_esc(item.grok_visual_evidence or '')}</p></div>"
-            "</div>"
-            f"<p>Candidate X: {_esc(item.candidate_x_text or '')}</p>"
-            f"<p>Candidate Y: {_esc(item.candidate_y_text or '')}</p>"
-            "</article>"
+    """Show one reconciled dispute at a time beside the full sealed page.
+
+    The viewer is the same case and image shell as the verification packet.
+    These decisions do not carry a box, and none is invented. The page does
+    not offer mark export, challenge closure, or approval.
+    """
+
+    if not decisions:
+        raise ReviewUsageError("pending review has no reconciled decision")
+    cases = [
+        _pending_case_html(
+            item,
+            rank=rank,
+            total=len(decisions),
+            batch_id=batch_id,
+            document_id=document_id,
+            page_name=page_name,
+            page_sha=page_sha,
+            width=width,
+            height=height,
+            image_relative=image_relative,
+            active=rank == 1,
         )
-    return (
-        "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
-        f"<title>Pending review {_esc(batch_id)}</title><style>{_STYLE}</style></head><body>"
-        f"<main><p class='kicker'>Batch {_esc(batch_id)} · document {document_id} · "
-        f"{_esc(page_name)} · {width}×{height}</p>"
-        f"<p class='kicker'>Page SHA-256 {_esc(page_sha)}</p>"
-        + "".join(sections)
-        + "<div class='viewport'><div class='sheet'>"
-        + (
-            f"<img class='page' src='{_esc(image_relative)}' width='{width}' height='{height}' "
-            "alt='Sealed source page. Pending human review.'>"
-        )
-        + "</div></div></main></body></html>"
+        for rank, item in enumerate(decisions, start=1)
+    ]
+    notes = (
+        "זו תצוגה לפני סגירת האתגור. אין כאן אישור קריאה ואין כאן סגירה.",
+        "הסכמה בין המודלים אינה בדיקה של אדם.",
+        "אין קואורדינטה אמינה במחלוקות האלה, ולכן מוצג העמוד המלא בלי מסגרת.",
     )
+    lines = [
+        "<!DOCTYPE html>",
+        '<html lang="he" dir="rtl">',
+        "<head>",
+        '<meta charset="utf-8">',
+        f"<title>Pending review {_esc(batch_id)}</title>",
+        "<style>",
+        _STYLE,
+        "</style>",
+        "</head>",
+        "<body>",
+        "<nav>",
+        *_comparison_nav_controls(),
+        "</nav>",
+        "<main>",
+        *cases,
+        "</main>",
+        '<details class="packet-notes">',
+        "<summary>הערות</summary>",
+        "<ul>",
+        *[f"<li>{_esc(item)}</li>" for item in notes],
+        "</ul>",
+        "</details>",
+        "<script>",
+        _SCRIPT,
+        "</script>",
+        "</body>",
+        "</html>",
+        "",
+    ]
+    return "\n".join(lines)
 
 
 def build_human_verification_packet(
@@ -1429,19 +1666,7 @@ def render_packet_html(
         "</head>",
         "<body>",
         "<nav>",
-        '<button type="button" id="prev">הקודם</button>',
-        '<div class="progress">',
-        '<span id="position">1 מתוך 1</span>',
-        '<span id="case-meta"></span>',
-        '<span id="view-status"></span>',
-        "</div>",
-        '<button type="button" id="next">הבא</button>',
-        '<div class="view-controls">',
-        '<button type="button" id="fit-page">עמוד מלא</button>',
-        '<button type="button" id="focus-region">מיקוד על המחלוקת</button>',
-        '<button type="button" id="zoom-out">התרחקות</button>',
-        '<button type="button" id="zoom-in">התקרבות</button>',
-        "</div>",
+        *_comparison_nav_controls(),
         '<details class="tools-drawer">',
         "<summary>כלים נוספים</summary>",
         "<div>",
@@ -2198,6 +2423,8 @@ def _case_html(
 
 _CATEGORY_HEBREW: Final[dict[str, str]] = {
     "MISSING_CONTENT": "אחת הקריאות כוללת טקסט שהקריאה השנייה לא כללה.",
+    "UNALIGNED_TEXT": "לא נמצאה התאמה מהימנה בין שתי קריאות. זו אינה קביעה שהשורה הושמטה.",
+    "AMBIGUOUS_ASSOCIATION": "הטקסט מופיע גם אצל הספק השני, בלי התאמה מהימנה בין המופעים.",
     "READING_ORDER": "המחלוקת היא על סדר הקריאה.",
     "NAME_OR_ENTITY": "המחלוקת היא על שם או על גוף.",
     "DATE_OR_NUMBER": "המחלוקת היא על תאריך או על מספר.",
@@ -2301,6 +2528,11 @@ def _proposal_sentence(proposal: VisualProposal | None) -> str:
         sentence = "המודל הציע יותר מאזור אחד ולא בחר ביניהם. זה לא אימות של התמלול."
     elif proposal.status == "NOT_FOUND":
         sentence = "המודל לא מצא אזור. זו הימנעות, לא כשל. התמלול נשאר NOT_VERIFIED."
+    elif proposal_withheld_for_uncertain_occurrence(proposal):
+        return (
+            "לא ניתן היה לזהות בוודאות לאיזה מופע בטקסט מתייחסת המחלוקת, "
+            "ולכן לא מוצג מיקום משוער. התמלול נשאר NOT_VERIFIED."
+        )
     else:
         sentence = "בקשת המיקום נכשלה. אין תיבה. התמלול נשאר NOT_VERIFIED."
     if proposal.explanation:
@@ -2319,13 +2551,18 @@ def _proposal_overlay(proposal: VisualProposal | None) -> str:
     several = len(proposal.boxes) > 1
     for index, box in enumerate(proposal.boxes, start=1):
         label = f"הצעה {index}" if several else "הצעת מיקום"
+        left = _norm_percent(box.x)
+        top = _norm_percent(box.y)
+        width = _norm_percent(box.width)
+        height = _norm_percent(box.height)
         parts.append(
             '<div class="proposal" data-provenance="MODEL_PROPOSED" '
             f'data-region="{index - 1}" '
             f'data-nx="{box.x}" data-ny="{box.y}" '
             f'data-nw="{box.width}" data-nh="{box.height}" '
-            f'style="left:{_norm_percent(box.x)}%;top:{_norm_percent(box.y)}%;'
-            f'width:{_norm_percent(box.width)}%;height:{_norm_percent(box.height)}%">'
+            f'data-ox="{box.x}" data-oy="{box.y}" '
+            f'data-original-left="{left}%" data-original-top="{top}%" '
+            f'style="left:{left}%;top:{top}%;width:{width}%;height:{height}%">'
             f'<span class="proposal-caption">{_esc(label)}</span></div>'
         )
     return "\n".join(parts)

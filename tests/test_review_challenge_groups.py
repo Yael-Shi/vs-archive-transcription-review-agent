@@ -276,7 +276,14 @@ def test_legacy_dispute_without_region_lists_links_only_when_unique() -> None:
     word = next(
         item for item in comparison.disputes if item.dispute_id == names["word_r2"]
     )
-    legacy = word.model_copy(update={"gpt_region_ids": [], "grok_region_ids": []})
+    legacy = word.model_copy(
+        update={
+            "gpt_region_ids": [],
+            "grok_region_ids": [],
+            "alignment_binding": None,
+            "alignment_id": None,
+        }
+    )
     linked = spans.link_alignment(legacy, comparison.alignments)
     assert linked is not None and linked.gpt_region_ids == ["r2"]
     # The same region split over two spans is ambiguous, so it is not linked.
@@ -478,11 +485,15 @@ def test_unlinked_dispute_is_never_grouped() -> None:
     word = next(
         item for item in comparison.disputes if item.dispute_id == names["word_r1"]
     )
+    # Region ids that match nothing are not enough once comparison has stored
+    # an alignment id. An unlinked v2 dispute says so explicitly.
     stray_one = word.model_copy(
         update={
             "dispute_id": "dsp_a",
             "gpt_region_ids": ["r9"],
             "grok_region_ids": ["r9"],
+            "alignment_binding": "unlinked",
+            "alignment_id": None,
         }
     )
     stray_two = word.model_copy(
@@ -490,6 +501,8 @@ def test_unlinked_dispute_is_never_grouped() -> None:
             "dispute_id": "dsp_b",
             "gpt_region_ids": ["r9"],
             "grok_region_ids": ["r9"],
+            "alignment_binding": "unlinked",
+            "alignment_id": None,
         }
     )
     groups = group_challenge_disputes(
@@ -623,7 +636,7 @@ def test_two_selected_disputes_share_one_group_one_crop_and_two_decisions(
 
     published = _published(controller)
     assert published.schema_version == "review-challenge-input-v3"
-    assert published.challenge_contract == "EVIDENCE_BOUND_V1"
+    assert published.challenge_contract == "EVIDENCE_BOUND_V2"
     assert len(published.groups or []) == 1
     group = (published.groups or [])[0]
     assert set(group.dispute_ids) == set(chosen)
@@ -975,7 +988,9 @@ def test_grouped_instructions_extend_the_legacy_text(tmp_path: Path) -> None:
         / "gpt"
         / "instructions_gpt.txt"
     ).read_text(encoding="utf-8")
-    legacy = controller_module._instructions("challenge")
+    legacy = controller_module._instructions(
+        "challenge", challenge_contract="EVIDENCE_BOUND_V2"
+    )
     assert text.startswith(legacy)
     assert "needs its own decision" in text
     assert "gpt" not in text.lower().replace("gpt_work", "")  # provider-anonymous

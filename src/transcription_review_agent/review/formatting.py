@@ -47,12 +47,17 @@ from transcription_review_agent.review.models import (
     ChallengeClosureRecord,
     ComparisonFile,
     Dispute,
+    DisputeCategory,
     FirstPassOutput,
     PageTranscription,
     ReconciledDecision,
     RecordedAlternativeReading,
 )
-from transcription_review_agent.review.spans import note_words_in, words
+from transcription_review_agent.review.spans import words
+from transcription_review_agent.review.typography import (
+    canonicalize_typography,
+    typographic_equivalence,
+)
 
 MISSING_SIDE = "∅"
 ILLEGIBLE_DISPLAY = "[illegible]"
@@ -74,6 +79,8 @@ def format_unresolved_alternatives(
     words for uncertainty.
     """
 
+    left = canonicalize_typography(left)
+    right = canonicalize_typography(right)
     left_view = _display_side(left, left_illegible)
     right_view = _display_side(right, right_illegible)
     if "\n" in left or "\n" in right:
@@ -192,7 +199,7 @@ def _partial_agreement_text(
     parts: list[str] = []
     for span in decision.partial_agreements:
         if span.role == "ADOPTED":
-            parts.append(span.gpt_text)
+            parts.append(canonicalize_typography(span.gpt_text))
             continue
         alternative = _format_change(span.gpt_text, span.grok_text)
         if alternative is None:
@@ -219,23 +226,55 @@ def render_aligned_span(
     keeps every remaining difference.
     """
 
+    disputes = [
+        dispute
+        for dispute in disputes
+        if typographic_equivalence(dispute.gpt_text, dispute.grok_text) is None
+    ]
     if not disputes:
+        equivalent = typographic_equivalence(left, right)
+        if equivalent is not None:
+            return equivalent.canonical_reading
         if words(left) == words(right):
-            return left
+            return canonicalize_typography(left)
         return format_unresolved_alternatives(
             left,
             right,
             left_illegible=left_illegible,
             right_illegible=right_illegible,
         )
-    if left_illegible or right_illegible:
-        return _unresolved_span(
-            left,
-            right,
-            disputes,
-            left_illegible=left_illegible,
-            right_illegible=right_illegible,
-        )
+    # Illegible display keeps its existing precedence over a selected reading.
+    # An uncertain category does not: a supported decision uses the same
+    # selection contract as every other dispute.
+    if not left_illegible and not right_illegible:
+        selected = _agreed_selected_text(left, right, disputes, decisions)
+        if selected is not None:
+            return canonicalize_typography(selected)
+    uncertain = _uncertain_alignment_text(left, right, disputes)
+    if uncertain is not None:
+        return uncertain
+    return _unresolved_span(
+        left,
+        right,
+        disputes,
+        decisions,
+        left_illegible=left_illegible,
+        right_illegible=right_illegible,
+    )
+
+
+def _agreed_selected_text(
+    left: str,
+    right: str,
+    disputes: Sequence[Dispute],
+    decisions: Mapping[str, ReconciledDecision],
+) -> str | None:
+    """The one reading every dispute on this span selects, or ``None``.
+
+    ``None`` means at least one dispute has no applicable selection, or the
+    selections disagree. The caller then keeps the unresolved display.
+    """
+
     chosen: list[str] = []
     for dispute in disputes:
         decision = decisions.get(dispute.dispute_id)
@@ -243,22 +282,10 @@ def render_aligned_span(
         if selected is None:
             selected = _partial_agreement_text(decision, dispute, left, right)
         if selected is None:
-            return _unresolved_span(
-                left,
-                right,
-                disputes,
-                left_illegible=left_illegible,
-                right_illegible=right_illegible,
-            )
+            return None
         chosen.append(selected)
     if len(set(chosen)) != 1:
-        return _unresolved_span(
-            left,
-            right,
-            disputes,
-            left_illegible=left_illegible,
-            right_illegible=right_illegible,
-        )
+        return None
     return chosen[0]
 
 
@@ -308,6 +335,46 @@ def recorded_alternative_readings(
                     )
                 )
     return found
+
+
+_UNCERTAIN_ALIGNMENT = frozenset(
+    {
+        DisputeCategory.UNALIGNED_TEXT,
+        DisputeCategory.AMBIGUOUS_ASSOCIATION,
+    }
+)
+
+
+def _uncertain_alignment_text(
+    left: str, right: str, disputes: Sequence[Dispute]
+) -> str | None:
+    """Show an unmatched reading without claiming the other side omitted it.
+
+    ``None`` means this span is not an uncertain association. A confirmed
+    omission still uses the empty-side marker.
+    """
+
+    if not disputes or any(
+        item.category not in _UNCERTAIN_ALIGNMENT for item in disputes
+    ):
+        return None
+    label = (
+        "unaligned"
+        if any(item.category is DisputeCategory.UNALIGNED_TEXT for item in disputes)
+        else "unassociated"
+    )
+    parts: list[str] = []
+    if left.strip():
+        parts.append(f"{label} gpt: {canonicalize_typography(left)}")
+    if right.strip():
+        parts.append(f"{label} grok: {canonicalize_typography(right)}")
+    if not parts:
+        parts.append(label)
+    body = " | ".join(parts)
+    if len(disputes) > 1:
+        identities = ",".join(item.dispute_id for item in disputes)
+        return f"[{identities}: {body}]"
+    return f"[{body}]"
 
 
 def _display_side(text: str, illegible: bool) -> str:
@@ -548,6 +615,8 @@ def _format_change(left_hunk: str, right_hunk: str) -> str | None:
     the alternative syntax, and leaves the rest of the line outside.
     """
 
+    left_hunk = canonicalize_typography(left_hunk)
+    right_hunk = canonicalize_typography(right_hunk)
     left_view = _display_side(left_hunk, False)
     right_view = _display_side(right_hunk, False)
     if not _alternative_hunk_unsafe(left_hunk, right_hunk):
@@ -591,28 +660,39 @@ def _unresolved_span(
     left: str,
     right: str,
     disputes: Sequence[Dispute],
+    decisions: Mapping[str, ReconciledDecision],
     *,
     left_illegible: bool,
     right_illegible: bool,
 ) -> str:
-    """Show the aligned source once, then any dispute text it does not already show."""
+    """Show the aligned source once, then disputes it does not already show.
+
+    A dispute is already represented only when its exact readings are the
+    aligned pair, a minimized change hunk of that pair, or one whole side
+    of the aligned pair. The first such dispute is the represented
+    occurrence. Another dispute with the same text is a separate occurrence
+    and stays visible. A token merely occurring in the line is not enough.
+    """
 
     alignment = (left, right)
-    extras: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    represented = _represented_pairs(left, right)
+    claimed: set[tuple[str, str]] = set()
+    extras: list[Dispute] = []
     show_alignment = left != right
     for dispute in disputes:
         pair = (dispute.gpt_text, dispute.grok_text)
-        if pair == alignment:
-            show_alignment = True
+        if pair == alignment or pair in _whole_side_pairs(left, right):
+            show_alignment = show_alignment or pair == alignment
             continue
-        if pair in seen or _contained_in_differing_alignment(pair, alignment):
+        if decision_selects_dispute(decisions.get(dispute.dispute_id), dispute):
             continue
-        seen.add(pair)
-        extras.append(pair)
+        if pair in represented and pair not in claimed:
+            claimed.add(pair)
+            continue
+        extras.append(dispute)
     parts: list[str] = []
     if left == right and left != "":
-        parts.append(left)
+        parts.append(canonicalize_typography(left))
         show_alignment = False
     show_empty_alignment = not (left == "" and right == "" and extras)
     if (show_alignment or not parts) and show_empty_alignment:
@@ -624,40 +704,101 @@ def _unresolved_span(
                 right_illegible=right_illegible,
             )
         )
-    for extra_left, extra_right in extras:
-        parts.append(format_unresolved_alternatives(extra_left, extra_right))
+    parts.extend(_format_preserved_disputes(extras))
     return "\n".join(parts)
 
 
-def _contained_in_differing_alignment(
-    pair: tuple[str, str],
-    alignment: tuple[str, str],
-) -> bool:
-    """A note already visible in the aligned text is not printed again.
+def _whole_side_pairs(left: str, right: str) -> set[tuple[str, str]]:
+    """One-sided copies of an entire side already shown in the alternatives.
 
-    A two-sided note is skipped when each side already sits inside a
-    differing aligned line. A one-sided note is skipped when its text is
-    already on the corresponding aligned side, including when both aligned
-    sides are the same line.
+    An agreed line does not show an omission, so a note of that whole line
+    is not included.
     """
 
-    left, right = pair
-    aligned_left, aligned_right = alignment
-    if pair == alignment:
-        return True
-    if left == "" and right == "":
-        return False
-    if left == "" or right == "":
-        note, side = (left, aligned_left) if right == "" else (right, aligned_right)
-        return _note_already_in_side(note, side)
-    if aligned_left == aligned_right:
-        return False
-    return left in aligned_left and right in aligned_right
+    if left == right:
+        return set()
+    pairs: set[tuple[str, str]] = set()
+    if left != "":
+        pairs.add((left, ""))
+    if right != "":
+        pairs.add(("", right))
+    return pairs
 
 
-def _note_already_in_side(note: str, side: str) -> bool:
-    """Whether ``note`` is the side or its words already occur there in order."""
+def _represented_pairs(left: str, right: str) -> set[tuple[str, str]]:
+    """Exact reading pairs the aligned rendering already shows once.
 
-    if note == side:
-        return True
-    return note_words_in(side, note)
+    A one-sided copy of an entire side is included only when the two sides
+    differ, because that side is already inside the line's alternatives.
+    A token inside an agreed line is not such a pair. A change hunk is
+    claimed by the first dispute only; a later dispute with the same hunk
+    is a separate occurrence.
+    """
+
+    pairs = {(left, right)}
+    pairs.update(_whole_side_pairs(left, right))
+    partitions = _partition_line(left, right)
+    if partitions is None:
+        return pairs
+    for kind, left_hunk, right_hunk in partitions:
+        if kind == "change":
+            pairs.add((left_hunk, right_hunk))
+    return pairs
+
+
+def _format_preserved_disputes(disputes: Sequence[Dispute]) -> list[str]:
+    """Render disputes the line did not already represent.
+
+    Identical canonical bodies keep their dispute ids. A single body uses
+    the existing alternative syntax.
+    """
+
+    bodies = [
+        format_unresolved_alternatives(dispute.gpt_text, dispute.grok_text)
+        for dispute in disputes
+    ]
+    counts: dict[str, int] = {}
+    for body in bodies:
+        counts[body] = counts.get(body, 0) + 1
+    rendered: list[str] = []
+    for dispute, body in zip(disputes, bodies, strict=True):
+        if counts[body] == 1:
+            rendered.append(body)
+            continue
+        rendered.append(f"[{dispute.dispute_id}: {body}]")
+    return rendered
+
+
+def complete_alternative_readings(
+    dispute: Dispute,
+    decision: ReconciledDecision | None = None,
+) -> dict[str, str | None]:
+    """Every reading a later human review must be able to inspect.
+
+    A partial-agreement preview is not this set. The dispute stores the
+    original provider readings. A reconciliation record stores the
+    candidates and any third readings beside that preview.
+    """
+
+    return {
+        "gpt_text": dispute.gpt_text,
+        "grok_text": dispute.grok_text,
+        "candidate_x_text": None if decision is None else decision.candidate_x_text,
+        "candidate_y_text": None if decision is None else decision.candidate_y_text,
+        "gpt_third_reading": None if decision is None else decision.gpt_third_reading,
+        "grok_third_reading": None if decision is None else decision.grok_third_reading,
+        "selected_reading": None if decision is None else decision.selected_reading,
+    }
+
+
+def format_unlocated_unresolved(dispute: Dispute) -> str:
+    """One unresolved dispute whose aligned line is not known.
+
+    The marker is display-only. It does not choose a reading and it does
+    not insert the text into a line. The dispute id keeps two disputes
+    with the same token distinguishable. Renderer markup is added after
+    the readings are canonicalized.
+    """
+
+    body = format_unresolved_alternatives(dispute.gpt_text, dispute.grok_text)
+    return f"[unlocated {dispute.dispute_id}: {body}]"

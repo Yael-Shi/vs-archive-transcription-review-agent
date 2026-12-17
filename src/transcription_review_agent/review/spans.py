@@ -60,10 +60,18 @@ def regions_equal(dispute: Dispute, alignment: RegionAlignment) -> bool:
 def same_span(dispute: Dispute, alignment: RegionAlignment) -> bool:
     """Whether ``dispute`` was raised for ``alignment``.
 
-    This is the rule final assembly has always used. It is the only
-    definition of the link; callers must not restate it.
+    A v2 dispute with an explicit binding uses that binding. A v1 dispute
+    leaves the binding empty, and then this is the region-and-text rule
+    assembly has always used. Callers must not restate either rule.
     """
 
+    if dispute.alignment_binding == "unlinked":
+        return False
+    if dispute.alignment_binding == "linked":
+        return (
+            dispute.alignment_id == alignment.alignment_id
+            and dispute.page_id == alignment.page_id
+        )
     equal = regions_equal(dispute, alignment)
     if (
         equal
@@ -102,6 +110,18 @@ def link_alignment(
 
     if dispute.category is DisputeCategory.READING_ORDER:
         return None
+    if dispute.alignment_binding == "unlinked":
+        return None
+    if dispute.alignment_binding == "linked":
+        if not dispute.alignment_id:
+            return None
+        matches = [
+            item
+            for item in alignments
+            if item.alignment_id == dispute.alignment_id
+            and item.page_id == dispute.page_id
+        ]
+        return matches[0] if len(matches) == 1 else None
     on_page = [item for item in alignments if item.page_id == dispute.page_id]
     if dispute.gpt_region_ids or dispute.grok_region_ids:
         candidates = [item for item in on_page if regions_equal(dispute, item)]

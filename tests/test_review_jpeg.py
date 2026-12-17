@@ -72,8 +72,8 @@ def test_sealed_jpeg_is_preserved_and_crops_use_a_derived_png(tmp_path) -> None:
 
 
 def test_unsupported_or_huge_jpeg_is_rejected() -> None:
-    sampled = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x08\x00\x08\x01\x01\x22\x00\xff\xd9"
-    with pytest.raises(ValueError, match="4:4:4"):
+    sampled = b"\xff\xd8\xff\xc0\x00\x0b\x08\x00\x08\x00\x08\x01\x01\x33\x00\xff\xd9"
+    with pytest.raises(ValueError, match="sampling factors"):
         jpeg_dimensions(sampled)
     huge = b"\xff\xd8\xff\xc0\x00\x0b\x08\x7f\xff\x7f\xff\x01\x01\x11\x00\xff\xd9"
     with pytest.raises(ValueError, match="exceed the review limit"):
@@ -136,6 +136,55 @@ def test_progressive_ac_and_refinement_match_baseline_pixels() -> None:
     )
     assert decode_jpeg(initial) == decode_jpeg(baseline)
     assert decode_jpeg(refined) == decode_jpeg(baseline)
+
+
+def test_baseline_420_matches_progressive_pixels() -> None:
+    y_dc = [0, 1, 2, 3]
+    baseline = _baseline_color(
+        16,
+        16,
+        y_sampling=0x22,
+        y_dc=y_dc,
+        cb_dc=[0],
+        cr_dc=[0],
+    )
+    progressive = _progressive_color(
+        16, 16, y_sampling=0x22, y_dc=y_dc, cb_dc=[0], cr_dc=[0]
+    )
+    assert decode_jpeg(baseline) == decode_jpeg(progressive)
+    assert jpeg_to_png(baseline) == jpeg_to_png(baseline)
+    _width, _height, rows, bpp = decode_jpeg(baseline)
+    assert bpp == 3
+    assert bytes(rows[0][:24]) == bytes((128, 128, 128)) * 8
+    assert bytes(rows[0][24:48]) == bytes((129, 129, 129)) * 8
+    assert bytes(rows[8][:24]) == bytes((130, 130, 130)) * 8
+    assert bytes(rows[8][24:48]) == bytes((131, 131, 131)) * 8
+
+
+def test_baseline_420_consumes_partial_mcu_blocks() -> None:
+    # Two MCUs across 24 pixels. The second MCU's right-hand Y blocks are
+    # outside the frame and must still be consumed before chroma.
+    y_dc = [10, 11, 12, 13, 14, 0, 15, 0]
+    image = _baseline_color(
+        24, 16, y_sampling=0x22, y_dc=y_dc, cb_dc=[0, 0], cr_dc=[0, 0]
+    )
+    width, height, rows, bpp = decode_jpeg(image)
+    assert (width, height, bpp) == (24, 16, 3)
+    expected = {0: 138, 8: 139, 16: 142}
+    for x, level in expected.items():
+        assert bytes(rows[0][x * 3 : (x + 8) * 3]) == bytes((level, level, level)) * 8
+    assert bytes(rows[8][16 * 3 :]) == bytes((143, 143, 143)) * 8
+
+
+def test_baseline_422_horizontal_upsampling() -> None:
+    image = _baseline_color(16, 8, y_sampling=0x21, y_dc=[0, 4], cb_dc=[0], cr_dc=[0])
+    progressive = _progressive_color(
+        16, 8, y_sampling=0x21, y_dc=[0, 4], cb_dc=[0], cr_dc=[0]
+    )
+    assert decode_jpeg(image) == decode_jpeg(progressive)
+    _width, _height, rows, _bpp = decode_jpeg(image)
+    assert bytes(rows[0][:24]) == bytes((128, 128, 128)) * 8
+    assert bytes(rows[0][24:48]) == bytes((132, 132, 132)) * 8
 
 
 def test_progressive_420_block_order_and_upsampling() -> None:
@@ -295,6 +344,58 @@ def _baseline_grayscale_ac(
         _dht(0x00, _DC_LUMINANCE_BITS, _DC_LUMINANCE_VALUES),
         _dht(0x10, _AC_LUMINANCE_BITS, _AC_LUMINANCE_VALUES),
         _scan([(1, 0x00)], 0, 63, 0, 0, writer.finish()),
+        b"\xff\xd9",
+    ]
+    return b"".join(parts)
+
+
+def _baseline_color(
+    width: int,
+    height: int,
+    *,
+    y_sampling: int,
+    y_dc: list[int],
+    cb_dc: list[int],
+    cr_dc: list[int],
+) -> bytes:
+    y_per_mcu = (y_sampling >> 4) * (y_sampling & 0x0F)
+    if len(y_dc) % y_per_mcu or len(cb_dc) != len(cr_dc):
+        raise ValueError("baseline fixture block counts do not fill MCUs")
+    mcu_count = len(cb_dc)
+    writer = _BitWriter()
+    dc_table = _dc_table()
+    ac_table = _ac_table()
+    eob = _code_for(ac_table, 0x00)
+    predictors = {1: 0, 2: 0, 3: 0}
+
+    def write_blocks(component_id: int, values: list[int]) -> None:
+        for value in values:
+            diff = value - predictors[component_id]
+            predictors[component_id] = value
+            category, extra = _category(diff)
+            writer.write(*_code_for(dc_table, category))
+            if category:
+                writer.write(extra, category)
+            writer.write(*eob)
+
+    for mcu in range(mcu_count):
+        write_blocks(1, y_dc[mcu * y_per_mcu : (mcu + 1) * y_per_mcu])
+        write_blocks(2, cb_dc[mcu : mcu + 1])
+        write_blocks(3, cr_dc[mcu : mcu + 1])
+    chroma = _marker(b"\xff\xdb", bytes([1]) + bytes([8] * 64))
+    parts = [
+        b"\xff\xd8",
+        _quant(),
+        chroma,
+        _frame(
+            b"\xff\xc0",
+            width,
+            height,
+            [(1, y_sampling, 0), (2, 0x11, 1), (3, 0x11, 1)],
+        ),
+        _dht(0x00, _DC_LUMINANCE_BITS, _DC_LUMINANCE_VALUES),
+        _dht(0x10, _AC_LUMINANCE_BITS, _AC_LUMINANCE_VALUES),
+        _scan([(1, 0x00), (2, 0x00), (3, 0x00)], 0, 63, 0, 0, writer.finish()),
         b"\xff\xd9",
     ]
     return b"".join(parts)

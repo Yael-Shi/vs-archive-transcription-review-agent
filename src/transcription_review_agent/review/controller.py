@@ -73,9 +73,14 @@ from transcription_review_agent.review.first_pass_contract import (
     first_pass_instruction_note,
     first_pass_schema_text,
 )
+from transcription_review_agent.review.representation import (
+    RepresentationConsistencyError,
+    require_consistent_representation,
+)
 from transcription_review_agent.review.provider_output_contract import (
-    challenge_instructions,
-    challenge_schema_text,
+    challenge_instructions_for,
+    challenge_schema_text_for,
+    evidence_assessment_contract_problem,
     matching_challenge_contract_pair,
     recognized_challenge_instruction_texts,
     recognized_challenge_schema_texts,
@@ -129,10 +134,12 @@ from transcription_review_agent.review.paths import (
     stage_dir_name,
 )
 from transcription_review_agent.review.runtime import (
+    CONFIRMED_PROVIDER_REJECTION_REASONS,
     MAX_INVALID_OUTPUT_RECOVERIES,
     ChallengeClosedEntry,
     ChallengeContract,
     ChallengeReconciledEntry,
+    is_evidence_bound_contract,
     ChallengeRoundState,
     ComparisonRecordedEntry,
     DocumentOpenedEntry,
@@ -205,7 +212,9 @@ class DocumentStatus:
 CHALLENGE_INPUT_V1: Final = "review-challenge-input-v1"
 CHALLENGE_INPUT_V2: Final = "review-challenge-input-v2"
 CHALLENGE_INPUT_V3: Final = "review-challenge-input-v3"
-EVIDENCE_BOUND_CONTRACT: ChallengeContract = "EVIDENCE_BOUND_V1"
+# Contract written for a newly opened round. An open round keeps its own value,
+# including EVIDENCE_BOUND_V1.
+EVIDENCE_BOUND_CONTRACT: ChallengeContract = "EVIDENCE_BOUND_V2"
 ChallengeLayout = Literal["UNGROUPED", "GROUPED"]
 
 
@@ -304,9 +313,8 @@ class AnonymousChallengeFile(BaseModel):
             raise ValueError(
                 "a historical grouped input carries no evidence-bound contract"
             )
-        if (
-            self.schema_version == CHALLENGE_INPUT_V3
-            and self.challenge_contract != EVIDENCE_BOUND_CONTRACT
+        if self.schema_version == CHALLENGE_INPUT_V3 and not is_evidence_bound_contract(
+            self.challenge_contract
         ):
             raise ValueError("an evidence-bound input must name its round contract")
         if self.groups is None or self.required_decision_ids is None:
@@ -367,6 +375,30 @@ class ReviewController:
         self.reviews_dir = reviews_root(reviews_dir)
         self.config = load_review_config({}) if config is None else config
         self.clock = clock if clock is not None else _utc_now
+
+    def read_sealed_page_ids(self, batch_id: str, document_id: int) -> tuple[str, ...]:
+        """Return sealed page ids. Does not copy images or write the ledger.
+
+        Uses the same bundle and image checks as ``open_sealed_document``.
+        An already open review must still match the sealed source bytes.
+        """
+
+        manifest, document_hash, _batch_hash, _transcription = self._sealed(
+            batch_id, document_id
+        )
+        state = self._store(batch_id).load()
+        pages, _derived = _page_assets(
+            manifest,
+            archive_document_dir(self.batches_dir, batch_id, document_id),
+        )
+        if state is not None and _has_document(state, document_id):
+            document = find_document(state, document_id)
+            if document.source_bundle_sha256 != document_hash:
+                raise ReviewIntegrityError("sealed document hash changed after intake")
+            self._require_unchanged_source(batch_id, document)
+        elif len(pages) > self.config.max_pages:
+            raise ReviewLimitError("page limit for this review is reached")
+        return tuple(page.page_id for page in pages)
 
     def open_sealed_document(self, batch_id: str, document_id: int) -> DocumentStatus:
         """Verify a sealed bundle, then copy page images into the review tree."""
@@ -521,7 +553,7 @@ class ReviewController:
             # Research covers an ordinary transient retry only.
             _resume_pending_task_install(
                 doc_root / stage_dir_name(stage_name, round_index) / "tasks" / provider,
-                evidence_bound=challenge_contract == EVIDENCE_BOUND_CONTRACT,
+                evidence_bound=is_evidence_bound_contract(challenge_contract),
             )
         if stage_name == "challenge":
             if existing_round is not None and evidence not in {
@@ -1114,11 +1146,45 @@ class ReviewController:
         *,
         kind: str,
         stage: str = "first_pass",
+        detail: str = "",
     ) -> DocumentStatus:
-        """Record a transient failure or a quota block. Quota is not retried."""
+        """Record a provider failure. This does not send or open an attempt.
 
-        if kind not in {"transient", "quota"}:
-            raise ReviewPolicyError("failure kind must be transient or quota")
+        ``transient`` may be retried once. ``quota`` is a quota block.
+        ``provider_rejected`` records an observed ``generation_blocked`` or
+        ``generation_failed`` signal and ends the current attempt. A timeout
+        is not that signal. ``operator_terminated`` ends the current attempt
+        because the operator said so, and it does not claim the provider
+        rejected the message.
+        """
+
+        if kind not in {
+            "transient",
+            "quota",
+            "provider_rejected",
+            "operator_terminated",
+        }:
+            raise ReviewPolicyError(
+                "failure kind must be transient, quota, provider_rejected, "
+                "or operator_terminated"
+            )
+        text = detail.strip()
+        if kind in {"transient", "quota"} and text:
+            raise ReviewPolicyError("transient and quota failures take no detail")
+        if (
+            kind == "provider_rejected"
+            and text not in CONFIRMED_PROVIDER_REJECTION_REASONS
+        ):
+            raise ReviewPolicyError(
+                "a confirmed provider rejection must be generation_blocked "
+                "or generation_failed"
+            )
+        if kind == "operator_terminated" and not text:
+            raise ReviewPolicyError("operator termination needs an explicit reason")
+        if kind == "operator_terminated" and len(text) > 2000:
+            raise ReviewPolicyError(
+                "the termination reason is too long (at most 2000 characters)"
+            )
         provider = _provider_name(provider)
         stage_name = _stage_name(stage)
         state, document = self._require_document(batch_id, document_id)
@@ -1130,6 +1196,11 @@ class ReviewController:
         runtime = _runtime_or_new(document, stage_name, provider, round_index)
         if kind == "quota" and runtime.status is ProviderStatus.QUOTA_BLOCKED:
             return self._status(state, document)
+        if runtime.status is ProviderStatus.FAILED and kind in {
+            "provider_rejected",
+            "operator_terminated",
+        }:
+            raise ReviewPolicyError("this provider attempt is already terminal")
         if runtime.status not in {
             ProviderStatus.AWAITING_MANUAL_DISPATCH,
             ProviderStatus.RUNNING,
@@ -1148,13 +1219,83 @@ class ReviewController:
                 stage=stage_name,  # type: ignore[arg-type]
                 round_index=round_index,
                 kind=kind,  # type: ignore[arg-type]
+                detail=text,
             )
         )
         return self._status(updated, find_document(updated, document_id))
 
-    def compare(self, batch_id: str, document_id: int) -> ComparisonFile:
+    def authorize_first_pass_retry(
+        self,
+        batch_id: str,
+        document_id: int,
+        provider: str,
+        *,
+        authorized: bool,
+    ) -> Path:
+        """Open one later first-pass attempt. A second call does not open another.
+
+        The provider must be waiting on its original attempt. That attempt's
+        task directory is copied aside, one transient failure is recorded, and
+        publish assigns the next task id. A provider that already succeeded is
+        left unchanged. A retry that is already waiting is returned as it is.
+        """
+
+        if authorized is not True:
+            raise ReviewPolicyError("first-pass retry is not authorized")
+        provider = _provider_name(provider)
+        _state, document = self._require_document(batch_id, document_id)
+        self._require_unchanged_source(batch_id, document)
+        runtime = provider_runtime(
+            document,
+            stage="first_pass",
+            provider=provider,
+            round_index=0,
+        )
+        doc_root = document_root(self.reviews_dir, batch_id, document_id)
+        if runtime.status is ProviderStatus.SUCCEEDED:
+            raise ReviewPolicyError(
+                "refusing to rerun a provider that already succeeded"
+            )
+        if (
+            runtime.status is ProviderStatus.AWAITING_MANUAL_DISPATCH
+            and runtime.transient_failures >= 1
+        ):
+            if runtime.attempt < 2:
+                raise ReviewIntegrityError("a spent retry is not an open attempt")
+            return _request_path(doc_root, "first_pass", provider, 0)
+        if runtime.status is ProviderStatus.AWAITING_MANUAL_DISPATCH:
+            if runtime.attempt != 1 or runtime.transient_failures != 0:
+                raise ReviewPolicyError(
+                    "this provider attempt cannot be dispatched again"
+                )
+            _preserve_rejected_task(
+                doc_root / stage_dir_name("first_pass", 0) / "tasks" / provider,
+                doc_root
+                / stage_dir_name("first_pass", 0)
+                / "attempts"
+                / f"a{runtime.attempt:02d}"
+                / "task",
+                rejected_attempt=runtime.attempt,
+            )
+            self.record_failure(
+                batch_id,
+                document_id,
+                provider,
+                kind="transient",
+                stage="first_pass",
+            )
+        elif runtime.status is not ProviderStatus.RETRYABLE_FAILURE:
+            raise ReviewPolicyError("this provider attempt cannot be dispatched again")
+        return self.publish(batch_id, document_id, provider, stage="first_pass")
+
+    def compare(
+        self, batch_id: str, document_id: int, *, _locked: bool = False
+    ) -> ComparisonFile:
         """Align provider text. The controller does not pick a confident winner."""
 
+        if not _locked:
+            with self._store(batch_id).exclusive_ledger():
+                return self.compare(batch_id, document_id, _locked=True)
         _state, document = self._require_document(batch_id, document_id)
         doc_root = document_root(self.reviews_dir, batch_id, document_id)
         gpt = _load_output(doc_root, document, "gpt")
@@ -1197,9 +1338,43 @@ class ReviewController:
         document_id: int,
         *,
         provisional: bool = False,
+        integrate_human_decisions: bool = False,
+        authorization: str | None = None,
+        _locked: bool = False,
     ) -> dict[str, Path]:
-        """Publish the four document outputs without touching the archive bundle."""
+        """Publish the four document outputs without touching the archive bundle.
 
+        ``integrate_human_decisions`` consumes a sealed human-integration
+        closure. It is not implied by the last saved decision. The live pilot
+        path is refused.
+        """
+
+        if not _locked:
+            with self._store(batch_id).exclusive_ledger():
+                return self.finalize(
+                    batch_id,
+                    document_id,
+                    provisional=provisional,
+                    integrate_human_decisions=integrate_human_decisions,
+                    authorization=authorization,
+                    _locked=True,
+                )
+        if integrate_human_decisions:
+            from transcription_review_agent.review.decision_integration import (
+                HUMAN_INTEGRATED_FINALIZATION_AUTHORIZATION,
+                live_pilot_reviews,
+            )
+
+            if provisional:
+                raise ReviewPolicyError(
+                    "human-integrated finalization is not a provisional report"
+                )
+            if authorization != HUMAN_INTEGRATED_FINALIZATION_AUTHORIZATION:
+                raise ReviewPolicyError(
+                    "human-integrated finalization requires explicit authorization"
+                )
+            if live_pilot_reviews(self.reviews_dir):
+                raise ReviewPolicyError("refusing to finalize the live pilot")
         state, document = self._require_document(batch_id, document_id)
         self._require_unchanged_source(batch_id, document)
         doc_root = document_root(self.reviews_dir, batch_id, document_id)
@@ -1227,6 +1402,22 @@ class ReviewController:
         comparison = (
             _load_comparison(doc_root, document) if len(succeeded) == 2 else None
         )
+        from transcription_review_agent.review.decision_integration import (
+            human_record_selects_integrated_path,
+            legacy_closure_forbidden,
+        )
+
+        if (
+            not integrate_human_decisions
+            and not provisional
+            and human_record_selects_integrated_path(
+                self.reviews_dir, batch_id, document_id, document
+            )
+        ):
+            raise ReviewPolicyError(
+                "human-integrated finalization is required and the legacy path "
+                "cannot bypass required human review"
+            )
         # A4: a completed proposal with substantive disputes needs an explicit
         # closure of the challenge stage. A reconciled round, or silence, is not one.
         unfinished_challenge = (
@@ -1238,26 +1429,82 @@ class ReviewController:
                 "substantive disputes need an explicitly closed challenge stage "
                 "before a completed review"
             )
+        if (
+            not integrate_human_decisions
+            and not provisional
+            and legacy_closure_forbidden(
+                self.reviews_dir, batch_id, document_id, document
+            )
+        ):
+            raise ReviewPolicyError(
+                "human-integrated finalization is required and the legacy path "
+                "cannot bypass required human review"
+            )
         identifications = _research_identifications(doc_root, document)
-        text = render_transcription(
-            page_ids=[page.page_id for page in document.pages],
-            gpt=gpt,
-            grok=grok,
-            comparison=comparison,
-            decisions=list(document.reconciled_decisions),
-        )
+        integrated = None
+        if integrate_human_decisions:
+            from transcription_review_agent.review.decision_integration import (
+                assess_integration,
+                finalization_quality,
+                integration_summary,
+                render_integrated_transcription,
+            )
+            from transcription_review_agent.review.human_verification import (
+                HumanVerificationSession,
+            )
+
+            closure = document.challenge_closure
+            if closure is None or closure.human_integration is None:
+                raise ReviewPolicyError(
+                    "human-integrated finalization requires a human-integrated closure"
+                )
+            session = HumanVerificationSession.open(
+                self.reviews_dir, batch_id, document_id
+            )
+            integrated = assess_integration(session)
+            if integrated.seal != closure.human_integration:
+                raise ReviewPolicyError(
+                    "the stored human-integration seal is stale for the current "
+                    "human decisions; finalization is refused. This closure is "
+                    "not migrated, reopened, or given a replacement authorization"
+                )
+            if not integrated.permitted:
+                raise ReviewPolicyError(
+                    "human integration blocks finalization: "
+                    + "; ".join(integrated.blockers)
+                )
+            text = render_integrated_transcription(
+                session, gpt=gpt, grok=grok, assessment=integrated
+            )
+        else:
+            text = render_transcription(
+                page_ids=[page.page_id for page in document.pages],
+                gpt=gpt,
+                grok=grok,
+                comparison=comparison,
+                decisions=list(document.reconciled_decisions),
+            )
         single = len(succeeded) == 1
         interim = single or provisional or unfinished_challenge
         completion = "interim_provisional" if interim else "completed"
-        quality = classify_quality(
-            single_provider=single,
-            gpt=gpt,
-            grok=grok,
-            comparison=comparison,
-            decisions=list(document.reconciled_decisions),
-            challenge_closure=document.challenge_closure,
-            interim=interim and not single,
-        )
+        if integrated is not None:
+            quality = finalization_quality(
+                integrated,
+                single_provider=single,
+                gpt=gpt,
+                grok=grok,
+                comparison=comparison,
+            )
+        else:
+            quality = classify_quality(
+                single_provider=single,
+                gpt=gpt,
+                grok=grok,
+                comparison=comparison,
+                decisions=list(document.reconciled_decisions),
+                challenge_closure=document.challenge_closure,
+                interim=interim and not single,
+            )
         report = build_report(
             batch_id=batch_id,
             document_id=document_id,
@@ -1289,6 +1536,9 @@ class ReviewController:
                 and item.selection_comparison_sha256 is not None
             ],
             challenge_closure=document.challenge_closure,
+            human_integration=(
+                None if integrated is None else integration_summary(integrated)
+            ),
         )
         summary = hebrew_summary(
             batch_id=batch_id,
@@ -1300,6 +1550,12 @@ class ReviewController:
             coverage_gaps=coverage_gap_ids(gpt, grok),
             single_provider=single,
         )
+        if integrated is not None:
+            summary += (
+                "\nהשילוב האנושי נכלל בתצוגה. "
+                "תוכן שלא הוכרע נשאר מסומן. "
+                "זו אינה פרסום ואינה רשומת למידה.\n"
+            )
         text_bytes = text.encode("utf-8")
         report_bytes = canonical_json(report).encode("utf-8")
         summary_bytes = summary.encode("utf-8")
@@ -1379,6 +1635,9 @@ class ReviewController:
         *,
         mode: str,
         reason: str,
+        integrate_human_decisions: bool = False,
+        authorization: str | None = None,
+        _locked: bool = False,
     ) -> DocumentStatus:
         """Explicitly close the challenge stage. Never inferred, never retried silently.
 
@@ -1391,8 +1650,35 @@ class ReviewController:
         A round with an open dispatch cannot be closed. Closing never decides a
         dispute: every substantive dispute without a resolved decision stays
         listed as unresolved and keeps both alternatives.
+
+        When ``integrate_human_decisions`` is set, closure also requires a
+        passing human-integration assessment and an explicit authorization.
+        Saving a decision does not call this method.
         """
 
+        if not _locked:
+            with self._store(batch_id).exclusive_ledger():
+                return self.close_challenge(
+                    batch_id,
+                    document_id,
+                    mode=mode,
+                    reason=reason,
+                    integrate_human_decisions=integrate_human_decisions,
+                    authorization=authorization,
+                    _locked=True,
+                )
+        if integrate_human_decisions:
+            from transcription_review_agent.review.decision_integration import (
+                HUMAN_INTEGRATED_CLOSURE_AUTHORIZATION,
+                live_pilot_reviews,
+            )
+
+            if authorization != HUMAN_INTEGRATED_CLOSURE_AUTHORIZATION:
+                raise ReviewPolicyError(
+                    "human-integrated closure requires explicit authorization"
+                )
+            if live_pilot_reviews(self.reviews_dir):
+                raise ReviewPolicyError("refusing to close the live pilot")
         if mode not in CLOSURE_MODES:
             raise ReviewPolicyError("unknown challenge closure mode")
         if not isinstance(reason, str) or not reason.strip():
@@ -1405,8 +1691,20 @@ class ReviewController:
             )
         state, document = self._require_document(batch_id, document_id)
         self._require_unchanged_source(batch_id, document)
+        from transcription_review_agent.review.decision_integration import (
+            human_record_selects_integrated_path,
+            legacy_closure_forbidden,
+        )
+
+        if not integrate_human_decisions and human_record_selects_integrated_path(
+            self.reviews_dir, batch_id, document_id, document
+        ):
+            raise ReviewPolicyError(
+                "human-integrated closure is required and the legacy path "
+                "cannot bypass required human review"
+            )
         existing = document.challenge_closure
-        if existing is not None:
+        if existing is not None and not integrate_human_decisions:
             if existing.mode == mode and existing.reason == reason:
                 return self._status(state, document)
             raise ReviewPolicyError("the challenge stage is already closed")
@@ -1423,6 +1721,25 @@ class ReviewController:
             for item in document.challenge_rounds
             if challenge_round_failed(item)
         ]
+        seal = None
+        if integrate_human_decisions:
+            from transcription_review_agent.review.decision_integration import (
+                assess_integration,
+            )
+            from transcription_review_agent.review.human_verification import (
+                HumanVerificationSession,
+            )
+
+            session = HumanVerificationSession.open(
+                self.reviews_dir, batch_id, document_id
+            )
+            assessment = assess_integration(session)
+            if not assessment.permitted or assessment.seal is None:
+                detail = (
+                    "; ".join(assessment.blockers) or "human integration is not ready"
+                )
+                raise ReviewPolicyError(f"human integration blocks closure: {detail}")
+            seal = assessment.seal
         record = ChallengeClosureRecord(
             mode=mode,  # type: ignore[arg-type]
             reason=reason,
@@ -1433,10 +1750,22 @@ class ReviewController:
             unresolved=describe_unresolved(
                 document, failed if mode == "PROVIDER_TERMINAL_FAILURE" else []
             ),
+            human_integration=seal,
         )
+        if existing is not None:
+            if existing == record:
+                return self._status(state, document)
+            raise ReviewPolicyError("the challenge stage is already closed")
         problem = challenge_closure_problem(document, record)
         if problem is not None:
             raise ReviewPolicyError(problem)
+        if not integrate_human_decisions and legacy_closure_forbidden(
+            self.reviews_dir, batch_id, document_id, document
+        ):
+            raise ReviewPolicyError(
+                "human-integrated closure is required and the legacy path "
+                "cannot bypass required human review"
+            )
         store = self._store(batch_id)
         current = store.load()
         assert current is not None
@@ -1456,8 +1785,18 @@ class ReviewController:
         return self._status(state, document)
 
     def _reconcile_if_ready(
-        self, batch_id: str, document_id: int, round_index: int
+        self,
+        batch_id: str,
+        document_id: int,
+        round_index: int,
+        *,
+        _locked: bool = False,
     ) -> None:
+        if not _locked:
+            with self._store(batch_id).exclusive_ledger():
+                return self._reconcile_if_ready(
+                    batch_id, document_id, round_index, _locked=True
+                )
         _state, document = self._require_document(batch_id, document_id)
         challenge = next(
             (
@@ -1495,7 +1834,7 @@ class ReviewController:
             right = next(
                 item for item in by_provider["grok"] if item.dispute_id == dispute_id
             )
-            if challenge.challenge_contract == EVIDENCE_BOUND_CONTRACT:
+            if is_evidence_bound_contract(challenge.challenge_contract):
                 dispute = disputes.get(dispute_id)
                 if dispute is None:
                     raise ReviewIntegrityError(
@@ -2131,7 +2470,7 @@ def _prepare_bundle(
     files["output_example.json"] = render_output_example(
         request,
         challenge_input=example_input,
-        evidence_bound=challenge_contract == EVIDENCE_BOUND_CONTRACT,
+        evidence_bound=is_evidence_bound_contract(challenge_contract),
     )
     if extra_files:
         overlap = set(extra_files) & set(files)
@@ -2144,7 +2483,7 @@ def _prepare_bundle(
         task_dir,
         files,
         replace_contract=replace_task_contract,
-        evidence_bound=challenge_contract == EVIDENCE_BOUND_CONTRACT,
+        evidence_bound=is_evidence_bound_contract(challenge_contract),
     )
     (stage_root / "output").mkdir(parents=True, exist_ok=True)
     recovered_output = doc_root / request.output_relative_path
@@ -2477,7 +2816,7 @@ def _write_challenge_input(
         challenge_input = AnonymousChallengeFile(
             schema_version=(
                 CHALLENGE_INPUT_V3
-                if challenge_contract == EVIDENCE_BOUND_CONTRACT
+                if is_evidence_bound_contract(challenge_contract)
                 else CHALLENGE_INPUT_V2
             ),
             disputes=items,
@@ -2599,9 +2938,7 @@ def _instructions(
             f"{first_pass_instruction_note()}"
         )
     if stage == "challenge":
-        return challenge_instructions(
-            evidence_bound=challenge_contract == EVIDENCE_BOUND_CONTRACT
-        )
+        return challenge_instructions_for(challenge_contract)
     return (
         "Use the preserved visual readings. Do not replace diplomatic spelling.\n"
         "The existing transcription of this document cannot corroborate itself.\n"
@@ -2622,9 +2959,7 @@ def _schema_text(
     if stage == "first_pass":
         return first_pass_schema_text()
     if stage == "challenge":
-        return challenge_schema_text(
-            evidence_bound=challenge_contract == EVIDENCE_BOUND_CONTRACT
-        )
+        return challenge_schema_text_for(challenge_contract)
     return (
         json.dumps(
             {
@@ -2845,7 +3180,7 @@ def _parse_provider_file(
             expected_contract=challenge.challenge_contract,
             provider=provider,
         )
-        if challenge.challenge_contract == EVIDENCE_BOUND_CONTRACT:
+        if is_evidence_bound_contract(challenge.challenge_contract):
             if published.schema_version != CHALLENGE_INPUT_V3:
                 raise ReviewOutputRejected(
                     "mismatched",
@@ -2863,6 +3198,13 @@ def _parse_provider_file(
                         else "mismatched"
                     )
                     raise ReviewOutputRejected(reason, str(exc)) from exc
+                assessment_problem = evidence_assessment_contract_problem(
+                    challenge.challenge_contract,
+                    decision.evidence_assessment,
+                    decision=decision.decision,
+                )
+                if assessment_problem is not None:
+                    raise ReviewOutputRejected("schema", assessment_problem)
         elif any(
             item.evidence_ref is not None or item.evidence_assessment is not None
             for item in model.decisions
@@ -2874,6 +3216,11 @@ def _parse_provider_file(
     placeholder = template_placeholder_problem(model.model_dump(mode="json"))
     if placeholder is not None:
         raise ReviewOutputRejected("schema", placeholder)
+    if isinstance(model, FirstPassOutput):
+        try:
+            require_consistent_representation(model)
+        except RepresentationConsistencyError as exc:
+            raise ReviewOutputRejected("schema", str(exc)) from exc
     return model
 
 
@@ -2901,10 +3248,10 @@ def _published_challenge_scopes(
         published = AnonymousChallengeFile.model_validate_json(path.read_bytes())
     except ValidationError as exc:
         raise ReviewIntegrityError("published challenge input is not readable") from exc
-    if expected_contract == EVIDENCE_BOUND_CONTRACT:
+    if is_evidence_bound_contract(expected_contract):
         if (
             published.schema_version != CHALLENGE_INPUT_V3
-            or published.challenge_contract != EVIDENCE_BOUND_CONTRACT
+            or published.challenge_contract != expected_contract
         ):
             raise ReviewIntegrityError(
                 "published challenge input disagrees with the evidence-bound ledger contract"
@@ -3062,7 +3409,7 @@ def _published_challenge_scopes(
                 "published provider task evidence is missing or inconsistent"
             )
         grouped_note = _grouped_challenge_note() if published.groups is not None else ""
-        evidence_bound = expected_contract == EVIDENCE_BOUND_CONTRACT
+        evidence_bound = is_evidence_bound_contract(expected_contract)
         instruction = task_root / f"instructions_{task_provider}.txt"
         schema = task_root / "output_schema.json"
         request = task_root / "work_request.json"
@@ -3074,15 +3421,18 @@ def _published_challenge_scopes(
             schema_text,
             evidence_bound=evidence_bound,
             grouped_note=grouped_note,
+            contract=expected_contract,
         )
         recognized_instructions = {
             item + grouped_note
             for item in recognized_challenge_instruction_texts(
-                evidence_bound=evidence_bound
+                evidence_bound=evidence_bound,
+                contract=expected_contract,
             )
         }
         recognized_schemas = recognized_challenge_schema_texts(
-            evidence_bound=evidence_bound
+            evidence_bound=evidence_bound,
+            contract=expected_contract,
         )
         if (
             contract_pair is None
@@ -3694,11 +4044,14 @@ def _task_directory_is_consistent(task_dir: Path, *, evidence_bound: bool) -> bo
     if readme_text != _sandbox_note():
         return False
     grouped_note = _grouped_challenge_note() if published.groups is not None else ""
+    if evidence_bound != is_evidence_bound_contract(published.challenge_contract):
+        return False
     pair = matching_challenge_contract_pair(
         instruction_text,
         schema_text,
         evidence_bound=evidence_bound,
         grouped_note=grouped_note,
+        contract=published.challenge_contract,
     )
     if pair is None:
         return False

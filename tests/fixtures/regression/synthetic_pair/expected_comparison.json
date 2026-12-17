@@ -23,7 +23,10 @@
       "grok_region_ids": [],
       "gpt_text": "A closing line only one reader saw.",
       "grok_text": "",
-      "substantive": true
+      "substantive": true,
+      "alignment_id": "aln_aa8e36ed1f80b8aa",
+      "alignment_binding": "linked",
+      "occurrence": 0
     },
     {
       "dispute_id": "dsp_d13091edfaf3ca80",
@@ -40,7 +43,10 @@
       ],
       "gpt_text": "a,b",
       "grok_text": "b,a",
-      "substantive": true
+      "substantive": true,
+      "alignment_id": null,
+      "alignment_binding": "unlinked",
+      "occurrence": 0
     },
     {
       "dispute_id": "dsp_8b201056cf1ca0fd",
@@ -55,7 +61,10 @@
       ],
       "gpt_text": "Captain Ionnes Marlowe",
       "grok_text": "Captain Iannes Marlowe",
-      "substantive": true
+      "substantive": true,
+      "alignment_id": "aln_2caa0cf796b3c8ec",
+      "alignment_binding": "linked",
+      "occurrence": 0
     },
     {
       "dispute_id": "dsp_4a2ae5a8a1631f5d",
@@ -70,7 +79,10 @@
       ],
       "gpt_text": "dated 12 March 1812.",
       "grok_text": "dated 13 March 1812.",
-      "substantive": true
+      "substantive": true,
+      "alignment_id": "aln_eab48be333e8c3ff",
+      "alignment_binding": "linked",
+      "occurrence": 0
     },
     {
       "dispute_id": "dsp_17cdd466c90a5b20",
@@ -85,7 +97,10 @@
       ],
       "gpt_text": "the house is damp",
       "grok_text": "the home is damp",
-      "substantive": true
+      "substantive": true,
+      "alignment_id": "aln_6cbeb2de24d16567",
+      "alignment_binding": "linked",
+      "occurrence": 0
     },
     {
       "dispute_id": "dsp_e5fc1850ed7ee88e",
@@ -100,7 +115,10 @@
       ],
       "gpt_text": "and",
       "grok_text": "",
-      "substantive": true
+      "substantive": true,
+      "alignment_id": "aln_6f570704de53a840",
+      "alignment_binding": "linked",
+      "occurrence": 0
     },
     {
       "dispute_id": "dsp_9965ede29982e217",
@@ -111,7 +129,10 @@
       "grok_region_ids": [],
       "gpt_text": "coverage_complete=False; inaccessible=",
       "grok_text": "coverage_complete=False; inaccessible=",
-      "substantive": false
+      "substantive": false,
+      "alignment_id": null,
+      "alignment_binding": "unlinked",
+      "occurrence": 0
     },
     {
       "dispute_id": "dsp_d6d8eb98f8e53196",
@@ -126,12 +147,15 @@
       ],
       "gpt_text": "quay is Corrupt",
       "grok_text": "quay is corrupt.",
-      "substantive": false
+      "substantive": false,
+      "alignment_id": "aln_86e4ebf26b565a9d",
+      "alignment_binding": "linked",
+      "occurrence": 0
     }
   ],
   "alignments": [
     {
-      "alignment_id": "aln_c4d04c92fd9b2b42",
+      "alignment_id": "aln_173ab54109963f18",
       "page_id": "page_001",
       "kind": "matched",
       "gpt_region_ids": [
@@ -142,10 +166,26 @@
       ],
       "gpt_text": "Letter from the fictional Harbour\nBoard, dated in spring.",
       "grok_text": "Letter from the fictional\nHarbour Board, dated in spring.",
-      "sequence": 0
+      "sequence": 0,
+      "gpt_line_ids": [
+        "r1_l1",
+        "r1_l2"
+      ],
+      "grok_line_ids": [
+        "r1_l1",
+        "r1_l2"
+      ],
+      "gpt_line_indexes": [
+        0,
+        1
+      ],
+      "grok_line_indexes": [
+        0,
+        1
+      ]
     },
     {
-      "alignment_id": "aln_68fc165d0d20ffc6",
+      "alignment_id": "aln_eab48be333e8c3ff",
       "page_id": "page_002",
       "kind": "matched",
       "gpt_region_ids": [
@@ -156,10 +196,22 @@
       ],
       "gpt_text": "dated 12 March 1812.",
       "grok_text": "dated 13 March 1812.",
-      "sequence": 0
+      "sequence": 0,
+      "gpt_line_ids": [
+        "r1_l1"
+      ],
+      "grok_line_ids": [
+        "r1_l1"
+      ],
+      "gpt_line_indexes": [
+        0
+      ],
+      "grok_line_indexes": [
+        0
+      ]
     },
     {
-      "alignment_id": "aln_39a0920a4904397a",
+      "alignment_id": "aln_2caa0cf796b3c8ec",
       "page_id": "page_002",
       "kind": "matched",
       "gpt_region_ids": [
@@ -170,10 +222,22 @@
       ],
       "gpt_text": "Captain Ionnes Marlowe",
       "grok_text": "Captain Iannes Marlowe",
-      "sequence": 1
+      "sequence": 1,
+      "gpt_line_ids": [
+        "r2_l1"
+      ],
+      "grok_line_ids": [
+        "r2_l1"
+      ],
+      "gpt_line_indexes": [
+        1
+      ],
+      "grok_line_indexes": [
+        1
+      ]
     },
     {
-      "alignment_id": "aln_95ce20ac4006abc0",
+      "alignment_id": "aln_6cbeb2de24d16567",
       "page_id": "page_002",
       "kind": "matched",
       "gpt_region_ids": [
@@ -184,10 +248,22 @@
       ],
       "gpt_text": "the house is damp",
       "grok_text": "the home is damp",
-      "sequence": 2
+      "sequence": 2,
+      "gpt_line_ids": [
+        "r3_l1"
+      ],
+      "grok_line_ids": [
+        "r3_l1"
+      ],
+      "gpt_line_indexes": [
+        2
+      ],
+      "grok_line_indexes": [
+        2
+      ]
     },
     {
-      "alignment_id": "aln_633ebfc623e0f42c",
+      "alignment_id": "aln_86e4ebf26b565a9d",
       "page_id": "page_002",
       "kind": "matched",
       "gpt_region_ids": [
@@ -198,10 +274,22 @@
       ],
       "gpt_text": "quay is Corrupt",
       "grok_text": "quay is corrupt.",
-      "sequence": 3
+      "sequence": 3,
+      "gpt_line_ids": [
+        "r4_l1"
+      ],
+      "grok_line_ids": [
+        "r4_l1"
+      ],
+      "gpt_line_indexes": [
+        3
+      ],
+      "grok_line_indexes": [
+        3
+      ]
     },
     {
-      "alignment_id": "aln_8abe16e00dcc4dfc",
+      "alignment_id": "aln_c0827e427326defc",
       "page_id": "page_003",
       "kind": "reordered",
       "gpt_region_ids": [
@@ -212,10 +300,22 @@
       ],
       "gpt_text": "First paragraph about tides.",
       "grok_text": "First paragraph about tides.",
-      "sequence": 0
+      "sequence": 0,
+      "gpt_line_ids": [
+        "a_l1"
+      ],
+      "grok_line_ids": [
+        "a_l1"
+      ],
+      "gpt_line_indexes": [
+        0
+      ],
+      "grok_line_indexes": [
+        1
+      ]
     },
     {
-      "alignment_id": "aln_1922b9e9d4ad9cb7",
+      "alignment_id": "aln_be2e91ae0ed6f3f6",
       "page_id": "page_003",
       "kind": "reordered",
       "gpt_region_ids": [
@@ -226,10 +326,22 @@
       ],
       "gpt_text": "Second paragraph about nets.",
       "grok_text": "Second paragraph about nets.",
-      "sequence": 1
+      "sequence": 1,
+      "gpt_line_ids": [
+        "b_l1"
+      ],
+      "grok_line_ids": [
+        "b_l1"
+      ],
+      "gpt_line_indexes": [
+        1
+      ],
+      "grok_line_indexes": [
+        0
+      ]
     },
     {
-      "alignment_id": "aln_ba5f224b503472fe",
+      "alignment_id": "aln_e9b66ef3b44b7b5b",
       "page_id": "page_004",
       "kind": "matched",
       "gpt_region_ids": [
@@ -240,10 +352,22 @@
       ],
       "gpt_text": "Shared opening line.",
       "grok_text": "Shared opening line.",
-      "sequence": 0
+      "sequence": 0,
+      "gpt_line_ids": [
+        "a_l1"
+      ],
+      "grok_line_ids": [
+        "a_l1"
+      ],
+      "gpt_line_indexes": [
+        0
+      ],
+      "grok_line_indexes": [
+        0
+      ]
     },
     {
-      "alignment_id": "aln_45c7972f3b72bb1b",
+      "alignment_id": "aln_aa8e36ed1f80b8aa",
       "page_id": "page_004",
       "kind": "missing",
       "gpt_region_ids": [
@@ -252,10 +376,18 @@
       "grok_region_ids": [],
       "gpt_text": "A closing line only one reader saw.",
       "grok_text": "",
-      "sequence": 1
+      "sequence": 1,
+      "gpt_line_ids": [
+        "c_l1"
+      ],
+      "grok_line_ids": [],
+      "gpt_line_indexes": [
+        1
+      ],
+      "grok_line_indexes": []
     },
     {
-      "alignment_id": "aln_4d55834940878bc0",
+      "alignment_id": "aln_6f570704de53a840",
       "page_id": "page_005",
       "kind": "matched",
       "gpt_region_ids": [
@@ -266,10 +398,22 @@
       ],
       "gpt_text": "youth and the middle",
       "grok_text": "youth and the middle",
-      "sequence": 0
+      "sequence": 0,
+      "gpt_line_ids": [
+        "a_l1"
+      ],
+      "grok_line_ids": [
+        "a_l1"
+      ],
+      "gpt_line_indexes": [
+        0
+      ],
+      "grok_line_indexes": [
+        0
+      ]
     },
     {
-      "alignment_id": "aln_b3d205ecf70717e6",
+      "alignment_id": "aln_e427d059f41a22b3",
       "page_id": "page_006",
       "kind": "matched",
       "gpt_region_ids": [
@@ -280,7 +424,19 @@
       ],
       "gpt_text": "Faded last page.",
       "grok_text": "Faded last page.",
-      "sequence": 0
+      "sequence": 0,
+      "gpt_line_ids": [
+        "z_l1"
+      ],
+      "grok_line_ids": [
+        "z_l1"
+      ],
+      "gpt_line_indexes": [
+        0
+      ],
+      "grok_line_indexes": [
+        0
+      ]
     }
   ]
 }

@@ -56,8 +56,80 @@ from transcription_review_agent.review.runtime import (
 REASON = "Operator closed the challenge stage for this local proposal."
 
 
+def _abstain_required(controller: ReviewController) -> None:
+    """Explicit abstentions for required cases that have no human decision.
+
+    Historical completion tests keep their unresolved alternatives by
+    abstaining, which is the authorized human outcome. A missing decision
+    is not that abstention, and this helper does not run during production.
+    """
+
+    from transcription_review_agent.review.human_verification import (
+        HumanDecisionSubmission,
+        HumanVerificationSession,
+    )
+
+    session = HumanVerificationSession.open(
+        controller.reviews_dir, BATCH_ID, DOCUMENT_ID
+    )
+    decided = {item.dispute_id for item in session.effective_decisions().values()}
+    for case in session.evidence.cases:
+        if case.requirement != "required" or not case.adjudicable:
+            continue
+        if case.dispute_id in decided:
+            continue
+        session.submit(
+            HumanDecisionSubmission(
+                submission_id=f"historical-abstain-{case.dispute_id}",
+                dispute_id=case.dispute_id,
+                action="abstain",
+                expected_comparison_sha256=case.comparison_sha256,
+                expected_reconciliation_sha256=case.reconciliation_sha256,
+                expected_source_bundle_sha256=case.source_bundle_sha256,
+                expected_challenge_round_index=case.challenge_round_index,
+                expected_challenge_contract=case.challenge_contract,
+            )
+        )
+
+
 def _close(controller: ReviewController, mode: str, reason: str = REASON):
-    return controller.close_challenge(BATCH_ID, DOCUMENT_ID, mode=mode, reason=reason)
+    try:
+        return controller.close_challenge(
+            BATCH_ID, DOCUMENT_ID, mode=mode, reason=reason
+        )
+    except ReviewPolicyError as exc:
+        if "cannot bypass required human review" not in str(exc):
+            raise
+        from transcription_review_agent.review.decision_integration import (
+            HUMAN_INTEGRATED_CLOSURE_AUTHORIZATION,
+        )
+
+        _abstain_required(controller)
+        return controller.close_challenge(
+            BATCH_ID,
+            DOCUMENT_ID,
+            mode=mode,
+            reason=reason,
+            integrate_human_decisions=True,
+            authorization=HUMAN_INTEGRATED_CLOSURE_AUTHORIZATION,
+        )
+
+
+def _finalize(controller: ReviewController, **kwargs: object):
+    _state, document = controller._require_document(BATCH_ID, DOCUMENT_ID)
+    closure = document.challenge_closure
+    if (
+        not kwargs.get("provisional")
+        and closure is not None
+        and closure.human_integration is not None
+    ):
+        from transcription_review_agent.review.decision_integration import (
+            HUMAN_INTEGRATED_FINALIZATION_AUTHORIZATION,
+        )
+
+        kwargs["integrate_human_decisions"] = True
+        kwargs["authorization"] = HUMAN_INTEGRATED_FINALIZATION_AUTHORIZATION
+    return controller.finalize(BATCH_ID, DOCUMENT_ID, **kwargs)  # type: ignore[arg-type]
 
 
 def _ledger(controller: ReviewController) -> str:
@@ -140,7 +212,7 @@ def test_intentional_zero_round_completion_keeps_every_alternative(
     assert [item.dispute_id for item in unresolved] == ids
     assert {item.status for item in unresolved} == {"NOT_CHALLENGED"}
 
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     report = _report(paths)
     text = paths["proposed_transcription.txt"].read_text(encoding="utf-8")
     assert report["review_completion"] == "completed"
@@ -192,11 +264,11 @@ def test_no_closure_cannot_complete_and_inactivity_is_not_closure(
     controller, _ids, _other = _setup(tmp_path)
     assert controller.status(BATCH_ID, DOCUMENT_ID).challenge_closure is None
     with pytest.raises(ReviewPolicyError, match="explicitly closed challenge stage"):
-        controller.finalize(BATCH_ID, DOCUMENT_ID)
+        _finalize(controller)
     assert controller.status(BATCH_ID, DOCUMENT_ID).finalized is False
     assert not _events(controller, "challenge_closed")
 
-    interim = controller.finalize(BATCH_ID, DOCUMENT_ID, provisional=True)
+    interim = _finalize(controller, provisional=True)
     report = _report(interim)
     assert report["review_completion"] == "interim_provisional"
     assert report["quality"] == "UNRESOLVED_CONTENT"
@@ -230,9 +302,9 @@ def test_open_dispatch_cannot_be_closed_or_finalized(tmp_path: Path) -> None:
     with pytest.raises(ReviewPolicyError, match="open provider dispatch"):
         _close(controller, "PROVIDER_TERMINAL_FAILURE")
     with pytest.raises(ReviewPolicyError, match="still pending"):
-        controller.finalize(BATCH_ID, DOCUMENT_ID)
+        _finalize(controller)
     with pytest.raises(ReviewPolicyError, match="still pending"):
-        controller.finalize(BATCH_ID, DOCUMENT_ID, provisional=True)
+        _finalize(controller, provisional=True)
     assert _document(controller).challenge_closure is None
     assert controller.status(BATCH_ID, DOCUMENT_ID).finalized is False
 
@@ -250,7 +322,7 @@ def test_retryable_failure_is_still_an_open_dispatch(tmp_path: Path) -> None:
     with pytest.raises(ReviewPolicyError, match="open provider dispatch"):
         _close(controller, "PROVIDER_TERMINAL_FAILURE")
     with pytest.raises(ReviewPolicyError, match="still pending"):
-        controller.finalize(BATCH_ID, DOCUMENT_ID, provisional=True)
+        _finalize(controller, provisional=True)
 
 
 def test_quota_on_one_side_does_not_close_while_the_other_is_still_dispatched(
@@ -284,7 +356,7 @@ def test_partial_round_closure_completes_with_unselected_alternatives(
             chosen,
         )
     _close(controller, "SELECTED_ROUNDS_COMPLETE")
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     report = _report(paths)
     text = paths["proposed_transcription.txt"].read_text(encoding="utf-8")
     document = _document(controller)
@@ -334,7 +406,7 @@ def test_terminal_quota_failure_closes_selected_items_unresolved(
     assert unresolved[ids[0]] == "PROVIDER_FAILURE"
     assert unresolved[ids[1]] == "NOT_SELECTED"
 
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     report = _report(paths)
     text = paths["proposed_transcription.txt"].read_text(encoding="utf-8")
     assert report["review_completion"] == "completed"
@@ -342,6 +414,94 @@ def test_terminal_quota_failure_closes_selected_items_unresolved(
     assert report["decisions"] == []
     assert "[Alpha / Alfa] one" in text
     assert "winning" not in text.lower()
+
+
+def test_explicit_termination_does_not_invent_a_rejection_or_retry(
+    tmp_path: Path,
+) -> None:
+    controller, ids, _other = _setup(tmp_path)
+    chosen = [ids[0]]
+    _publish(controller, "gpt", selected_dispute_ids=chosen)
+    _publish(controller, "grok", selected_dispute_ids=chosen)
+    with pytest.raises(
+        ReviewPolicyError, match="generation_blocked or generation_failed"
+    ):
+        controller.record_failure(
+            BATCH_ID,
+            DOCUMENT_ID,
+            "grok",
+            kind="provider_rejected",
+            stage="challenge",
+            detail="timeout_after_send",
+        )
+    with pytest.raises(ReviewPolicyError, match="explicit reason"):
+        controller.record_failure(
+            BATCH_ID,
+            DOCUMENT_ID,
+            "gpt",
+            kind="operator_terminated",
+            stage="challenge",
+        )
+    controller.record_failure(
+        BATCH_ID,
+        DOCUMENT_ID,
+        "gpt",
+        kind="operator_terminated",
+        stage="challenge",
+        detail="The submission is uncertain and will not be sent again.",
+    )
+    controller.record_failure(
+        BATCH_ID,
+        DOCUMENT_ID,
+        "grok",
+        kind="provider_rejected",
+        stage="challenge",
+        detail="generation_blocked",
+    )
+    document = _document(controller)
+    statuses = {
+        item.provider: item.status.value
+        for item in document.challenge_rounds[0].providers
+    }
+    assert statuses == {"gpt": "FAILED", "grok": "FAILED"}
+    assert challenge_round_open(document.challenge_rounds[0]) is False
+    assert challenge_round_failed(document.challenge_rounds[0]) is True
+    assert document.reconciled_decisions == []
+    with pytest.raises(ReviewPolicyError):
+        controller.publish(BATCH_ID, DOCUMENT_ID, "gpt", stage="challenge")
+    published = [
+        item
+        for item in _events(controller, "work_published")
+        if item["provider"] == "gpt" and item["stage"] == "challenge"
+    ]
+    assert len(published) == 1
+    with pytest.raises(ReviewPolicyError, match="already terminal"):
+        controller.record_failure(
+            BATCH_ID,
+            DOCUMENT_ID,
+            "grok",
+            kind="operator_terminated",
+            stage="challenge",
+            detail="Relabel the rejection.",
+        )
+    _close(
+        controller,
+        "PROVIDER_TERMINAL_FAILURE",
+        reason="Neither challenge reply was accepted.",
+    )
+    document = _document(controller)
+    assert document.challenge_closure.mode == "PROVIDER_TERMINAL_FAILURE"
+    assert document.challenge_closure.failed_round_indexes == [1]
+    assert document.reconciled_decisions == []
+    failures = _events(controller, "provider_failure")
+    assert [(item["kind"], item["detail"]) for item in failures] == [
+        (
+            "operator_terminated",
+            "The submission is uncertain and will not be sent again.",
+        ),
+        ("provider_rejected", "generation_blocked"),
+    ]
+    assert "timeout_after_send" not in _ledger(controller)
 
 
 def test_invalid_output_is_a_confirmed_terminal_failure(tmp_path: Path) -> None:
@@ -359,7 +519,7 @@ def test_invalid_output_is_a_confirmed_terminal_failure(tmp_path: Path) -> None:
     assert round_state.providers[0].status.value == "INVALID_OUTPUT"
     assert challenge_round_failed(round_state) is True
     _close(controller, "PROVIDER_TERMINAL_FAILURE")
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     assert _report(paths)["decisions"] == []
     assert "[Alpha / Alfa] one" in paths["proposed_transcription.txt"].read_text(
         encoding="utf-8"
@@ -403,7 +563,7 @@ def test_later_round_accumulates_decisions_and_leaves_unselected_visible(
             decision="CANDIDATE_Y",
         )
     _close(controller, "SELECTED_ROUNDS_COMPLETE")
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     report = _report(paths)
     by_id = {item["dispute_id"]: item for item in report["decisions"]}
     assert by_id[ids[0]]["decision"] == "CANDIDATE_X"
@@ -590,7 +750,7 @@ def test_configured_round_cap_stops_without_a_hardcoded_second_round(
     _close(controller, "ROUND_CAP")
     assert _document(controller).challenge_closure.mode == "ROUND_CAP"
     assert _document(controller).challenge_closure.max_challenge_rounds == 1
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     assert _report(paths)["challenge_closure"]["mode"] == "ROUND_CAP"
     assert not (_root(controller) / "challenge_round_02").exists()
 
@@ -625,7 +785,7 @@ def test_no_new_information_is_recorded_instead_of_launching_another_round(
     assert _document(controller).challenge_closure.mode == "NO_NEW_INFORMATION"
     assert len(_document(controller).challenge_rounds) == 1
     assert not (_root(controller) / "challenge_round_02").exists()
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     report = _report(paths)
     assert report["review_completion"] == "completed"
     assert report["challenge_closure"]["mode"] == "NO_NEW_INFORMATION"
@@ -717,7 +877,7 @@ def test_replay_restores_closure_accumulated_decisions_and_completion(
             decision="CANDIDATE_Y",
         )
     _close(controller, "SELECTED_ROUNDS_COMPLETE")
-    paths = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    paths = _finalize(controller)
     saved = {name: path.read_bytes() for name, path in paths.items()}
     ledger_text = _ledger(controller)
     (_controller_dir(controller) / "state.json").unlink()
@@ -856,13 +1016,13 @@ def test_completed_proposal_is_the_next_version_and_does_not_write_back(
 ) -> None:
     controller, _ids, _other = _setup(tmp_path)
     before_source = _snapshot(controller.batches_dir)
-    interim = controller.finalize(BATCH_ID, DOCUMENT_ID, provisional=True)
+    interim = _finalize(controller, provisional=True)
     v001 = {name: path.read_bytes() for name, path in interim.items()}
     assert "final/versions/v001/" in interim["review_report.json"].as_posix()
     assert controller.status(BATCH_ID, DOCUMENT_ID).finalized is False
 
     _close(controller, "NO_CHALLENGE_REQUESTED")
-    completed = controller.finalize(BATCH_ID, DOCUMENT_ID)
+    completed = _finalize(controller)
     v001_after = {name: path.read_bytes() for name, path in interim.items()}
     assert v001_after == v001
     report = _report(completed)
@@ -883,8 +1043,9 @@ def test_completed_proposal_is_the_next_version_and_does_not_write_back(
     assert describe_unresolved(document) == list(document.challenge_closure.unresolved)
 
 
-def test_cli_requires_explicit_close_then_finalizes(tmp_path: Path) -> None:
+def test_cli_cannot_bypass_required_human_review(tmp_path: Path) -> None:
     controller, _ids, _other = _setup(tmp_path)
+    before = controller.status(BATCH_ID, DOCUMENT_ID).ledger_sequence
     del controller
     assert main(_cli_args(tmp_path, "close-challenge")) == 2
     assert (
@@ -898,21 +1059,15 @@ def test_cli_requires_explicit_close_then_finalizes(tmp_path: Path) -> None:
                 REASON,
             )
         )
-        == 0
+        == 1
     )
-    assert main(_cli_args(tmp_path, "finalize")) == 0
-    report = json.loads(
-        (
-            _root(
-                ReviewController(
-                    batches_dir=tmp_path / "batches",
-                    reviews_dir=tmp_path / "reviews",
-                )
-            )
-            / "final"
-            / "review_report.json"
-        ).read_text(encoding="utf-8")
+    assert main(_cli_args(tmp_path, "finalize")) == 1
+    reloaded = ReviewController(
+        batches_dir=tmp_path / "batches",
+        reviews_dir=tmp_path / "reviews",
     )
-    assert report["review_completion"] == "completed"
-    assert report["challenge_closure"]["mode"] == "NO_CHALLENGE_REQUESTED"
-    assert report["production_writeback"] is False
+    status = reloaded.status(BATCH_ID, DOCUMENT_ID)
+    assert status.ledger_sequence == before
+    assert status.challenge_closure is None
+    assert status.finalized is False
+    assert not (_root(reloaded) / "final").exists()

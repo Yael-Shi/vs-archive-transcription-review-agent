@@ -57,6 +57,7 @@ from transcription_review_agent.constants import SHA256_PATTERN
 from transcription_review_agent.review.errors import (
     ReviewIntegrityError,
     ReviewPathError,
+    ReviewPolicyError,
 )
 from transcription_review_agent.review.models import WorkRequest
 from transcription_review_agent.review.original_image_stage import (
@@ -88,6 +89,9 @@ _DIR_MODE = 0o700
 _FILE_MODE = 0o600
 _PROVIDERS = ("gpt", "grok")
 _SUPPORTED_ATTEMPT = 1
+_ATTEMPT_IDENTITY = frozenset(
+    {"manifest.json", "prompt.txt", "work_request.json", "output_example.json"}
+)
 _REPARSE_ATTRIBUTE = 0x400
 _INVALID_FILE_ATTRIBUTES = 0xFFFFFFFF
 _DRIVE = re.compile(r"^([A-Za-z]):[\\/](.*)$")
@@ -363,6 +367,142 @@ def load_desktop_file_queue(
         return _verified(prepared)
     finally:
         _release_lock(lock)
+
+
+def sync_authorized_provider_attempt(
+    *,
+    batches_dir: Path,
+    batch_id: str,
+    document_id: int,
+    queue_root: Path | str,
+    work_requests: Sequence[WorkRequest],
+    reviews_dir: Path,
+    provider: str,
+    authorized: bool,
+    mount_root: Path | None = None,
+) -> None:
+    """Replace one provider's request identity. The sealed page stays put.
+
+    The other provider, both images, both schemas, and both output directories
+    are compared and left unchanged. A request that already matches is kept.
+    """
+
+    if authorized is not True:
+        raise ReviewPolicyError("desktop attempt replacement is not authorized")
+    if provider not in _PROVIDERS:
+        raise ReviewPolicyError("desktop attempt replacement requires gpt or grok")
+    location = resolve_desktop_queue_root(queue_root, mount_root=mount_root)
+    sealed = archive_document_dir(reviews_root(batches_dir), batch_id, document_id)
+    prepared = _prepare(
+        sealed,
+        location,
+        work_requests,
+        protected_roots=(reviews_root(reviews_dir),),
+        expected_batch_id=batch_id,
+        expected_document_id=document_id,
+    )
+    lock = _acquire_lock(_lock_path(location, prepared.batch_id, prepared.document_id))
+    try:
+        _sync_authorized_locked(prepared, provider)
+    finally:
+        _release_lock(lock)
+
+
+def _sync_authorized_locked(prepared: _Prepared, provider: str) -> None:
+    document = prepared.document
+    payloads = prepared.payloads
+    present = {name: _read_task_files(document / name) for name in _PROVIDERS}
+    if _queue_matches(document, present, payloads):
+        return
+    other = _other(provider)
+    if not _files_match(present[other], payloads[other]):
+        raise ReviewIntegrityError("refusing to change the other provider task")
+    current = present[provider]
+    expected = payloads[provider]
+    if set(current) != set(expected):
+        raise ReviewIntegrityError(
+            "staged provider directory contains an unexpected file"
+        )
+    for name in ("output_schema.json",):
+        if current[name] != expected[name]:
+            raise ReviewIntegrityError("refusing to change the published schema")
+    for name in current:
+        if name.startswith("original.") and current[name] != expected[name]:
+            raise ReviewIntegrityError("refusing to change the sealed page")
+    for name, payload in expected.items():
+        if current[name] == payload or name in _ATTEMPT_IDENTITY:
+            continue
+        raise ReviewIntegrityError(
+            "desktop attempt replacement changes more than the request identity"
+        )
+    old = WorkRequest.model_validate_json(current["work_request.json"])
+    new = WorkRequest.model_validate_json(expected["work_request.json"])
+    if (
+        new.attempt != old.attempt + 1
+        or new.provider != old.provider
+        or new.document_id != old.document_id
+        or new.batch_id != old.batch_id
+        or new.stage != old.stage
+        or new.page_ids != old.page_ids
+        or new.source_bundle_sha256 != old.source_bundle_sha256
+        or new.output_relative_path != old.output_relative_path
+    ):
+        raise ReviewIntegrityError(
+            "desktop attempt replacement does not follow the published attempt"
+        )
+    output = document / provider / _OUTPUT_DIR
+    before_output = _output_bytes(output)
+    for name in sorted(_ATTEMPT_IDENTITY):
+        if current[name] != expected[name]:
+            _replace_exact(document / provider / name, expected[name])
+    if _output_bytes(output) != before_output:
+        raise ReviewIntegrityError(
+            "desktop attempt replacement changed provider output"
+        )
+    _replace_exact(document / _INDEX_NAME, _index_bytes(payloads))
+    _require_exact(document, payloads, sealed_image=prepared.sealed_image)
+
+
+def _queue_matches(
+    document: Path,
+    present: Mapping[str, Mapping[str, bytes]],
+    payloads: Mapping[str, Mapping[str, bytes]],
+) -> bool:
+    index = document / _INDEX_NAME
+    return (
+        index.is_file()
+        and not index.is_symlink()
+        and all(_files_match(present[name], payloads[name]) for name in _PROVIDERS)
+        and index.read_bytes() == _index_bytes(payloads)
+    )
+
+
+def _files_match(present: Mapping[str, bytes], expected: Mapping[str, bytes]) -> bool:
+    return set(present) == set(expected) and all(
+        present[name] == payload for name, payload in expected.items()
+    )
+
+
+def _output_bytes(output: Path) -> dict[str, bytes]:
+    _reject_if_reparse(output)
+    if not output.is_dir():
+        raise ReviewIntegrityError("desktop output directory escapes the task")
+    found: dict[str, bytes] = {}
+    for path in output.iterdir():
+        if path.is_symlink() or not path.is_file():
+            raise ReviewIntegrityError("desktop output directory escapes the task")
+        found[path.name] = path.read_bytes()
+    return found
+
+
+def _replace_exact(path: Path, payload: bytes) -> None:
+    if path.is_symlink() or not path.is_file():
+        raise ReviewIntegrityError("refusing to replace a desktop queue link")
+    if path.read_bytes() == payload:
+        return
+    temporary = path.with_name(f".{path.name}.retry")
+    _write_new(temporary, payload)
+    os.replace(temporary, path)
 
 
 def _publish_at(
